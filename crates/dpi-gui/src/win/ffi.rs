@@ -1,7 +1,8 @@
 //! Minimal Win32 / Shell / GDI FFI for the GUI. No external binding crates.
 
 #![cfg(windows)]
-#![allow(non_snake_case, non_upper_case_globals, dead_code)]
+// Type names mirror the Win32 headers they describe (HWND, HBRUSH, ...).
+#![allow(non_snake_case, non_upper_case_globals, dead_code, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
 

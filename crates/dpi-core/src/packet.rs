@@ -289,50 +289,77 @@ fn parse_l4(
 // ---------------------------------------------------------------------------
 
 /// One's-complement sum folding helper.
-pub fn fold_checksum(mut sum: u32) -> u16 {
+pub fn fold_checksum(sum: u32) -> u16 {
+    fold_u64(sum as u64)
+}
+
+#[inline]
+fn fold_u64(mut sum: u64) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
 }
 
-fn sum_bytes(mut sum: u32, data: &[u8]) -> u32 {
+/// Add the 16-bit big-endian words of `data` to `sum`. Eight bytes are
+/// consumed per step (one mask/add pair instead of eight loads and shifts);
+/// the result is bit-for-bit identical to the byte-wise definition, including
+/// the odd trailing byte which is padded on the right (`byte << 8`).
+#[inline]
+fn sum_bytes(mut sum: u64, data: &[u8]) -> u64 {
+    // Whole 64-bit words. Four u16 words per word: add the two in even
+    // positions and the two in odd positions without crossing a 32-bit half,
+    // then add the halves. Each half is at most 0x1FFFE, so no carry escapes.
+    let mut words = data.chunks_exact(8);
+    for c in &mut words {
+        let w = u64::from_be_bytes(c.try_into().unwrap());
+        let even = w & 0x0000_FFFF_0000_FFFF;
+        let odd = (w >> 16) & 0x0000_FFFF_0000_FFFF;
+        let pairs = even + odd;
+        // Each half is a 17-bit sum (0x1FFFE at most), hence the 0x1FFFF mask.
+        sum += (pairs & 0x1_FFFF) + (pairs >> 32);
+    }
+    let rest = words.remainder();
     let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+    while i + 1 < rest.len() {
+        sum += u16::from_be_bytes([rest[i], rest[i + 1]]) as u64;
         i += 2;
     }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
+    if i < rest.len() {
+        sum += (rest[i] as u64) << 8;
     }
     sum
 }
 
 pub fn checksum(data: &[u8]) -> u16 {
-    fold_checksum(sum_bytes(0, data))
+    fold_u64(sum_bytes(0, data))
 }
 
 /// TCP/UDP checksum over pseudo-header + segment (whose checksum field is
 /// zeroed). Allocation-free: the pseudo-header words are summed directly
 /// instead of being materialised in a temporary buffer.
 pub fn l4_checksum(src: IpAddr, dst: IpAddr, protocol: u8, segment: &[u8]) -> u16 {
-    let mut sum = 0u32;
+    // The pseudo-header is 8 (IPv4) or 40 (IPv6) bytes: whole words, so it can
+    // be summed with the same word-wise helper as the segment itself.
+    let mut sum = 0u64;
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
-            sum = sum_bytes(sum, &s.octets());
-            sum = sum_bytes(sum, &d.octets());
-            sum += protocol as u32;
-            sum += (segment.len() as u16) as u32;
+            let pseudo = [
+                s.octets()[0], s.octets()[1], s.octets()[2], s.octets()[3], d.octets()[0], d.octets()[1], d.octets()[2], d.octets()[3],
+            ];
+            sum = sum_bytes(sum, &pseudo);
+            sum += protocol as u64;
+            sum += segment.len() as u64;
         }
         (IpAddr::V6(s), IpAddr::V6(d)) => {
             sum = sum_bytes(sum, &s.octets());
             sum = sum_bytes(sum, &d.octets());
-            sum += ((segment.len() as u32) >> 16) + ((segment.len() as u32) & 0xffff);
-            sum += protocol as u32;
+            sum += (segment.len() as u64 >> 16) + (segment.len() as u64 & 0xffff);
+            sum += protocol as u64;
         }
         _ => {}
     }
-    fold_checksum(sum_bytes(sum, segment))
+    fold_u64(sum_bytes(sum, segment))
 }
 
 fn ipv4_header_checksum(header: &mut [u8]) {
@@ -369,7 +396,7 @@ pub fn build_tcp_segment(
         return None;
     }
     let tcp_hdr_len = tcp.header_len;
-    if tcp_hdr_len < 20 || tcp_hdr_len > 60 {
+    if !(20..=60).contains(&tcp_hdr_len) {
         return None;
     }
     let l4_len = tcp_hdr_len + payload.len();
@@ -498,7 +525,7 @@ pub fn canonical_fingerprint_with_info(raw: &[u8], info: &PacketInfo) -> u128 {
     }
     .filter(|&o| o + 2 <= end);
     let zeros = [0u8; 2];
-    let mut h = Fnv128::new();
+    let mut h = Fingerprint::new();
     let mut pos = 0usize;
     for cks in [ip_cks, l4_cks].into_iter().flatten() {
         if cks < pos {
@@ -513,12 +540,20 @@ pub fn canonical_fingerprint_with_info(raw: &[u8], info: &PacketInfo) -> u128 {
     h.finish()
 }
 
-fn fnv64(mut h: u64, data: &[u8]) -> u64 {
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+/// Mix one 64-bit word into `h` (multiply-xor-shift, one dependent
+/// multiplication per word).
+#[inline]
+fn mix_word(mut h: u64, w: u64) -> u64 {
+    h ^= w;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ h >> 29
+}
+
+#[inline]
+fn octets_to_u64(b: &[u8]) -> u64 {
+    let mut w = [0u8; 8];
+    w.copy_from_slice(b);
+    u64::from_ne_bytes(w)
 }
 
 /// Cheap 64-bit "location" of a packet: addresses, ports, TCP sequence
@@ -528,51 +563,175 @@ fn fnv64(mut h: u64, data: &[u8]) -> u64 {
 /// (and its per-byte hashing) entirely. A collision only costs one extra
 /// fingerprint comparison; it can never cause a false match.
 pub fn packet_location_key(info: &PacketInfo) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
+    let mut h = 0x243f_6a88_85a3_08d3u64;
     match (info.src, info.dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
-            h = fnv64(h, &s.octets());
-            h = fnv64(h, &d.octets());
+            h = mix_word(h, u32::from(s) as u64);
+            h = mix_word(h, u32::from(d) as u64);
         }
         (IpAddr::V6(s), IpAddr::V6(d)) => {
-            h = fnv64(h, &s.octets());
-            h = fnv64(h, &d.octets());
+            let so = s.octets();
+            let do_ = d.octets();
+            h = mix_word(h, octets_to_u64(&so[8..]));
+            h = mix_word(h, octets_to_u64(&so[..8]));
+            h = mix_word(h, octets_to_u64(&do_[8..]));
+            h = mix_word(h, octets_to_u64(&do_[..8]));
         }
         _ => {}
     }
-    h = fnv64(h, &info.src_port.to_be_bytes());
-    h = fnv64(h, &info.dst_port.to_be_bytes());
+    h = mix_word(h, (info.src_port as u64) << 16 | info.dst_port as u64);
     if let Some(t) = info.tcp {
-        h = fnv64(h, &t.seq.to_be_bytes());
+        h = mix_word(h, t.seq as u64);
     }
-    h = fnv64(h, &(info.total_len as u32).to_be_bytes());
-    fnv64(h, &[info.version, info.protocol])
+    h = mix_word(h, (info.total_len as u64) << 8 | (info.version as u64) << 3 | info.protocol as u64);
+    // Final avalanche so the low bits (which the hash table uses for
+    // bucketing) are as well distributed as the high bits.
+    h ^= h >> 32;
+    h = h.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    h ^ (h >> 32)
 }
 
-/// Cheapest possible 128-bit fingerprint: two independent FNV-1a 64-bit chains.
-pub struct Fnv128 {
-    a: u64,
-    b: u64,
+/// 128-bit packet fingerprint: two independent multiplicative hash chains
+/// fed with 64-bit words (eight bytes per step instead of one). It is a
+/// streaming hash: the value depends only on the bytes fed, not on how they
+/// were split across [`Fingerprint::update`] calls.
+#[derive(Clone)]
+pub struct Fingerprint {
+    a: [u64; 2],
+    b: [u64; 2],
+    buf: [u8; 16],
+    buf_len: usize,
 }
 
-impl Fnv128 {
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fingerprint {
     pub fn new() -> Self {
-        Self {
-            a: 0xcbf29ce484222325,
-            b: 0x84222325cbf29ce4,
+        Self { a: [0xcbf2_9ce4_8422_2325, 0x9e37_79b9_7f4a_7c15], b: [0x8422_2325_cbf2_9ce4, 0xd6e8_feb8_6659_fd93], buf: [0; 16], buf_len: 0 }
+    }
+
+    /// Absorb a 16-byte block: four independent chains, so the per-word
+    /// multiply latency overlaps instead of serialising.
+    #[inline]
+    fn absorb_block(&mut self, lo: u64, hi: u64) {
+        self.a[0] = (self.a[0] ^ lo).wrapping_mul(0x100_0000_01b3);
+        self.a[1] = (self.a[1] ^ hi.rotate_left(31)).wrapping_mul(0x100_0000_01b3);
+        self.b[0] = (self.b[0] ^ lo.rotate_left(17) ^ 0x9e).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.b[1] = (self.b[1] ^ hi ^ 0x5a).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        // Complete a partially filled block from the previous call first.
+        if self.buf_len != 0 {
+            let take = (16 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 16 {
+                let (lo, hi) = block_words(&self.buf);
+                self.absorb_block(lo, hi);
+                self.buf = [0; 16];
+                self.buf_len = 0;
+            } else {
+                return;
+            }
+        }
+        let mut blocks = data.chunks_exact(16);
+        for c in &mut blocks {
+            let (lo, hi) = block_words(c);
+            self.absorb_block(lo, hi);
+        }
+        let rest = blocks.remainder();
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
         }
     }
-    pub fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.a ^= byte as u64;
-            self.a = self.a.wrapping_mul(0x100000001b3);
-            self.b ^= (byte as u64).rotate_left(3) ^ 0x9e;
-            self.b = self.b.wrapping_mul(0x100000001b3);
+
+    /// Fold a pending partial block into the state. Its length is mixed in so
+    /// that inputs differing only in trailing zero bytes cannot collide.
+    #[inline]
+    fn flush_pending(&mut self) {
+        if self.buf_len != 0 {
+            let (mut lo, mut hi) = block_words(&self.buf);
+            let tag = (self.buf_len as u64) << 56;
+            lo ^= tag;
+            hi ^= tag.rotate_left(32);
+            self.absorb_block(lo, hi);
+            self.buf = [0; 16];
+            self.buf_len = 0;
         }
     }
-    pub fn finish(&self) -> u128 {
-        ((self.a as u128) << 64) | self.b as u128
+
+    pub fn finish(&mut self) -> u128 {
+        self.flush_pending();
+        let mut a = self.a[0] ^ self.a[1].rotate_left(29);
+        let mut b = self.b[0] ^ self.b[1].rotate_left(41);
+        // Final avalanche so related inputs do not produce related outputs.
+        a ^= a >> 31;
+        a = a.wrapping_mul(0x736a_5c9b_4ea5_f1a3);
+        a ^= a >> 32;
+        b ^= b >> 29;
+        b = b.wrapping_mul(0x6c92_2467_2b9a_5cd1);
+        b ^= b >> 32;
+        ((a as u128) << 64) | b as u128
     }
+}
+
+#[inline]
+fn block_words(block: &[u8]) -> (u64, u64) {
+    let lo = u64::from_ne_bytes(block[..8].try_into().unwrap());
+    let hi = u64::from_ne_bytes(block[8..].try_into().unwrap());
+    (lo, hi)
+}
+
+/// Return a copy of `raw` whose IPv4 header and TCP/UDP checksums are all
+/// valid. Captured outbound packets may carry offloaded (invalid) checksums,
+/// so packets held back and reinjected later must be normalised first.
+pub fn normalize_packet(raw: &[u8]) -> Option<Vec<u8>> {
+    let info = parse_packet(raw).ok()?;
+    let mut out = raw[..info.total_len].to_vec();
+    if info.version == 4 {
+        let hdr_len = info.l4_offset;
+        out[10] = 0;
+        out[11] = 0;
+        let c = checksum(&out[..hdr_len]);
+        out[10..12].copy_from_slice(&c.to_be_bytes());
+    }
+    let l4_start = info.l4_offset;
+    if info.protocol == IPPROTO_TCP {
+        let cks_off = l4_start + 16;
+        if cks_off + 2 > out.len() {
+            return None;
+        }
+        out[cks_off] = 0;
+        out[cks_off + 1] = 0;
+        let c = l4_checksum(info.src, info.dst, IPPROTO_TCP, &out[l4_start..]);
+        out[cks_off..cks_off + 2].copy_from_slice(&c.to_be_bytes());
+    } else if info.protocol == IPPROTO_UDP {
+        let cks_off = l4_start + 6;
+        if cks_off + 2 > out.len() {
+            return None;
+        }
+        let old = [out[cks_off], out[cks_off + 1]];
+        out[cks_off] = 0;
+        out[cks_off + 1] = 0;
+        let mut c = l4_checksum(info.src, info.dst, IPPROTO_UDP, &out[l4_start..]);
+        if c == 0 {
+            if info.version == 4 && old == [0, 0] {
+                // IPv4 UDP checksum 0 means "none"; keep it that way.
+                c = 0;
+            } else {
+                c = 0xffff;
+            }
+        }
+        out[cks_off..cks_off + 2].copy_from_slice(&c.to_be_bytes());
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -632,7 +791,7 @@ mod tests {
             copy[20 + 16] = 0; // l4_offset = 20; TCP checksum at +16
             copy[20 + 17] = 0;
         }
-        let mut h = Fnv128::new();
+        let mut h = Fingerprint::new();
         h.update(&copy);
         h.update(&(copy.len() as u32).to_be_bytes());
         h.finish()
@@ -691,47 +850,3 @@ mod tests {
     }
 }
 
-/// Return a copy of `raw` whose IPv4 header and TCP/UDP checksums are all
-/// valid. Captured outbound packets may carry offloaded (invalid) checksums,
-/// so packets held back and reinjected later must be normalised first.
-pub fn normalize_packet(raw: &[u8]) -> Option<Vec<u8>> {
-    let info = parse_packet(raw).ok()?;
-    let mut out = raw[..info.total_len].to_vec();
-    if info.version == 4 {
-        let hdr_len = info.l4_offset;
-        out[10] = 0;
-        out[11] = 0;
-        let c = checksum(&out[..hdr_len]);
-        out[10..12].copy_from_slice(&c.to_be_bytes());
-    }
-    let l4_start = info.l4_offset;
-    if info.protocol == IPPROTO_TCP {
-        let cks_off = l4_start + 16;
-        if cks_off + 2 > out.len() {
-            return None;
-        }
-        out[cks_off] = 0;
-        out[cks_off + 1] = 0;
-        let c = l4_checksum(info.src, info.dst, IPPROTO_TCP, &out[l4_start..]);
-        out[cks_off..cks_off + 2].copy_from_slice(&c.to_be_bytes());
-    } else if info.protocol == IPPROTO_UDP {
-        let cks_off = l4_start + 6;
-        if cks_off + 2 > out.len() {
-            return None;
-        }
-        let old = [out[cks_off], out[cks_off + 1]];
-        out[cks_off] = 0;
-        out[cks_off + 1] = 0;
-        let mut c = l4_checksum(info.src, info.dst, IPPROTO_UDP, &out[l4_start..]);
-        if c == 0 {
-            if info.version == 4 && old == [0, 0] {
-                // IPv4 UDP checksum 0 means "none"; keep it that way.
-                c = 0;
-            } else {
-                c = 0xffff;
-            }
-        }
-        out[cks_off..cks_off + 2].copy_from_slice(&c.to_be_bytes());
-    }
-    Some(out)
-}

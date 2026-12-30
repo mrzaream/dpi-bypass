@@ -18,7 +18,7 @@ pub fn data_dir() -> PathBuf {
                 return PathBuf::from(pd).join("DpiBypass");
             }
         }
-        return PathBuf::from(r"C:\ProgramData\DpiBypass");
+        PathBuf::from(r"C:\ProgramData\DpiBypass")
     }
     #[cfg(not(windows))]
     {

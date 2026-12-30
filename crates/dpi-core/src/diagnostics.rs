@@ -59,6 +59,9 @@ pub struct ProbeReport {
     pub with_bypass: ProbeSet,
     /// True if the engine was running and the strategy was actually applied.
     pub bypass_engaged: bool,
+    /// Name of the strategy that was applied for the `with_bypass` probes.
+    #[serde(default)]
+    pub active_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -187,7 +190,7 @@ fn classify_tls_failure(domain: &str, direct: &ProbeSet) -> Option<Finding> {
             ),
         }),
         Some(TlsOutcome::Closed) => Some(Finding::SniFiltering {
-            detail: format!("The server closed the connection after the ClientHello without responding."),
+            detail: "The server closed the connection after the ClientHello without responding.".to_string(),
         }),
         Some(TlsOutcome::Error(e)) => Some(Finding::Inconclusive { detail: format!("TLS probe failed with a local error: {e}") }),
         None => None,
@@ -259,9 +262,7 @@ pub fn classify(report: &ProbeReport) -> Diagnosis {
             ),
         };
         can_help = true;
-        recommendation = format!(
-            "Keep the engine running. If other sites are still affected, run Auto-tune for those domains — the best strategy can differ per domain and network."
-        );
+        recommendation = "Keep the engine running. If other sites are still affected, run Auto-tune for those domains — the best strategy can differ per domain and network.".to_string();
         findings.insert(0, primary.clone());
     } else if bypass_tls_ok && direct_tls_ok {
         primary = Finding::NoFilteringDetected {
@@ -277,7 +278,7 @@ pub fn classify(report: &ProbeReport) -> Diagnosis {
         primary = Finding::BypassIneffective {
             detail: format!(
                 "The active profile ('{}') did not get a ServerHello from {domain}. {}",
-                "strategy",
+                report.active_profile.as_deref().unwrap_or("unnamed"),
                 if direct_tls_ok { "Notably, direct TLS succeeded, so this strategy may be breaking the connection — try another profile." }
                 else { "DPI may be using a different technique for this domain/network; try another strategy via Auto-tune." }
             ),
@@ -298,7 +299,7 @@ pub fn classify(report: &ProbeReport) -> Diagnosis {
         let rec = if direct_ip_timeout {
             format!("Local packet manipulation cannot help while {domain} is blocked at the IP level. Try a different network or a tunnel/VPN if you need access.")
         } else {
-            format!("The TCP handshake itself is being reset/refused. This tool only alters packets after a connection exists, so it cannot help here.")
+            "The TCP handshake itself is being reset/refused. This tool only alters packets after a connection exists, so it cannot help here.".to_string()
         };
         let existing = findings
             .iter()
@@ -383,6 +384,7 @@ mod tests {
             direct,
             with_bypass: bypass,
             bypass_engaged: engaged,
+            active_profile: Some("fake_ttl_split".into()),
         }
     }
 
@@ -483,6 +485,15 @@ mod tests {
         let d = classify(&report(direct, ProbeSet::default(), false, good_dns()));
         assert!(matches!(d.primary, Finding::ConnectionReset { .. }));
         assert!(!d.can_local_help);
+    }
+
+    #[test]
+    fn ineffective_bypass_names_the_active_profile() {
+        let mut direct = connected();
+        direct.tls = Some(TlsOutcome::ServerHello);
+        let bypass = ProbeSet { tcp: Some(TcpOutcome::Connected), tls: Some(TlsOutcome::Reset), quic_responded: None };
+        let d = classify(&report(direct, bypass, true, good_dns()));
+        assert!(d.primary.detail().contains("('fake_ttl_split')"), "{}", d.primary.detail());
     }
 
     #[test]

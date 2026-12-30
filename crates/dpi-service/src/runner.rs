@@ -1,9 +1,17 @@
 //! The capture → engine → re-inject pipeline. Platform-independent: the
 //! Windows binary plugs in a WinDivert `PacketIo`; tests plug in a mock.
+//!
+//! DNS over HTTPS never runs on the capture thread. A `DohQuery` instruction
+//! parks the original query in a small bounded table and hands the lookup to a
+//! worker; the capture loop keeps draining packets and delivers the answer
+//! (or forwards the untouched original) when the worker reports back. A slow
+//! or blocked DoH server therefore costs nothing but DNS latency.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dpi_core::engine::{Engine, EngineEvent, EngineEventKind, EngineStats, Instruction};
 use dpi_core::{dns, packet, Config};
@@ -66,27 +74,33 @@ struct CacheEntry {
 }
 
 pub struct DohCache {
-    entries: std::collections::HashMap<(String, u16), CacheEntry>,
+    entries: HashMap<(String, u16), CacheEntry>,
     cap: usize,
 }
 
 impl DohCache {
     pub fn new(cap: usize) -> Self {
-        Self { entries: std::collections::HashMap::new(), cap: cap.clamp(16, 2048) }
+        Self { entries: HashMap::new(), cap: cap.clamp(16, 2048) }
     }
 
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn get(&mut self, key: &(String, u16), now_ms: u64) -> Option<Vec<std::net::IpAddr>> {
-        let e = self.entries.get(key)?;
-        let fresh = now_ms.saturating_sub(e.stored_at_ms) < (e.min_ttl as u64).saturating_mul(1000);
+        let fresh = {
+            let e = self.entries.get(key)?;
+            now_ms.saturating_sub(e.stored_at_ms) < (e.min_ttl as u64).saturating_mul(1000)
+        };
         if !fresh {
             self.entries.remove(key);
             return None;
         }
-        Some(e.ips.clone())
+        Some(self.entries.get(key)?.ips.clone())
     }
 
     fn put(&mut self, key: (String, u16), ips: Vec<std::net::IpAddr>, min_ttl: u32, now_ms: u64) {
@@ -97,6 +111,75 @@ impl DohCache {
             }
         }
         self.entries.insert(key, CacheEntry { ips, min_ttl: min_ttl.clamp(30, 300), stored_at_ms: now_ms });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Asynchronous DoH resolution
+// ---------------------------------------------------------------------------
+
+/// Worker threads resolving DNS queries over DoH. More than one so that a slow
+/// answer for one name does not serialise every other lookup behind it.
+const DOH_WORKERS: usize = 3;
+/// Queries in flight at once. Beyond this the original query is forwarded to
+/// the system resolver untouched rather than being held.
+const MAX_PENDING_DOH: usize = 64;
+/// Identical retransmissions of one in-flight query that are answered by the
+/// same DoH result.
+const MAX_COALESCED_PER_QUERY: usize = 4;
+/// Extra time a query may wait past the resolver's own timeout before the
+/// original is released to the system resolver.
+type DohKey = (String, u16);
+type DohJob = (DohKey, Vec<u8>);
+type DohJobQueue = Arc<Mutex<Receiver<DohJob>>>;
+/// Expiry grace; a field so tests can shorten it.
+const DOH_EXPIRY_GRACE_MS: u64 = 1500;
+type DohResult = (DohKey, Result<Vec<u8>, String>);
+
+/// A DNS query (or several identical ones) waiting for its DoH answer.
+struct PendingDoh {
+    /// `(wire query sent to DoH, original packet to answer or forward)`.
+    queries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Parsed form of the first wire query (all of them share it).
+    query: dns::DnsQuery,
+    timeout_ms: u64,
+    queued_at: Instant,
+}
+
+impl PendingDoh {
+    fn expired(&self, now: Instant, grace_ms: u64) -> bool {
+        now.duration_since(self.queued_at) >= Duration::from_millis(self.timeout_ms + grace_ms)
+    }
+}
+
+/// Spawn the worker pool. Workers exit when every sender is dropped.
+fn spawn_doh_workers(
+    resolver: Arc<dyn DohResolver>,
+    jobs: DohJobQueue,
+    results: Sender<DohResult>,
+) {
+    for _ in 0..DOH_WORKERS {
+        let resolver = Arc::clone(&resolver);
+        let jobs = Arc::clone(&jobs);
+        let results = results.clone();
+        std::thread::Builder::new()
+            .name("doh-worker".into())
+            .spawn(move || loop {
+                let job = {
+                    // Lock only for the `recv`; it is released as soon as a job
+                    // is taken so the other workers can pick up the next one.
+                    match jobs.lock().unwrap_or_else(|e| e.into_inner()).recv() {
+                        Ok(job) => job,
+                        Err(_) => return,
+                    }
+                };
+                let (key, wire) = job;
+                let result = resolver.post(&wire).map_err(|e| e.to_string());
+                if results.send((key, result)).is_err() {
+                    return;
+                }
+            })
+            .expect("failed to spawn DoH worker thread");
     }
 }
 
@@ -115,12 +198,35 @@ pub struct Runner<'a> {
     pub cache: DohCache,
     /// Reused instruction buffer: avoids a heap allocation per captured packet.
     inst_buf: Vec<Instruction>,
+    doh_jobs: Sender<(DohKey, Vec<u8>)>,
+    doh_results: Receiver<DohResult>,
+    pending: HashMap<DohKey, PendingDoh>,
+    expiry_grace_ms: u64,
 }
 
 impl<'a> Runner<'a> {
     pub fn new(io: &'a mut dyn PacketIo, shared: Arc<Mutex<Shared>>, resolver: Arc<dyn DohResolver>, stop: Arc<AtomicBool>) -> Self {
         let cap = shared.lock().unwrap_or_else(|e| e.into_inner()).config.doh.cache_entries;
-        Self { io, shared, resolver, stop, cache: DohCache::new(cap), inst_buf: Vec::with_capacity(4) }
+        let (job_tx, job_rx) = channel::<DohJob>();
+        let (result_tx, result_rx) = channel::<DohResult>();
+        spawn_doh_workers(Arc::clone(&resolver), Arc::new(Mutex::new(job_rx)), result_tx);
+        Self {
+            io,
+            shared,
+            resolver,
+            stop,
+            cache: DohCache::new(cap),
+            inst_buf: Vec::with_capacity(4),
+            doh_jobs: job_tx,
+            doh_results: result_rx,
+            pending: HashMap::new(),
+            expiry_grace_ms: DOH_EXPIRY_GRACE_MS,
+        }
+    }
+
+    /// Number of DNS queries currently waiting for a DoH answer.
+    pub fn pending_doh(&self) -> usize {
+        self.pending.len()
     }
 
     /// Run until `stop` is set or the IO backend fails fatally.
@@ -135,8 +241,10 @@ impl<'a> Runner<'a> {
                 }
                 Ok(None) => {
                     consecutive_errors = 0;
-                    // Timers: flush held segments whose timeout expired.
-                    let tick_packets = {
+                    // Timers: flush held segments whose timeout expired, and
+                    // deliver DoH answers that arrived meanwhile.
+                    self.poll_doh();
+                    let mut tick_packets = {
                         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                         let now = guard.now_ms();
                         let inst = guard.engine.tick(now);
@@ -144,7 +252,7 @@ impl<'a> Runner<'a> {
                         Self::log_events(&mut guard, &events);
                         inst
                     };
-                    self.execute(&tick_packets, None);
+                    self.execute(&mut tick_packets, None);
                 }
                 Err(e) => {
                     consecutive_errors += 1;
@@ -157,14 +265,18 @@ impl<'a> Runner<'a> {
                         // Backend is dead (driver unloaded, handle invalid...).
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
+        // The handle is about to close; a query still parked here was never
+        // re-injected, so let it continue to the system resolver untouched.
+        self.release_pending_doh();
     }
 
     /// Process one captured outbound packet.
     pub fn process(&mut self, raw: &[u8]) {
+        self.poll_doh();
         let mut instructions = std::mem::take(&mut self.inst_buf);
         instructions.clear();
         {
@@ -178,7 +290,8 @@ impl<'a> Runner<'a> {
                 Self::log_events(&mut guard, &events);
             }
         }
-        self.execute(&instructions, Some(raw));
+        self.execute(&mut instructions, Some(raw));
+        instructions.clear();
         self.inst_buf = instructions;
     }
 
@@ -203,7 +316,9 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn execute(&mut self, instructions: &[Instruction], original: Option<&[u8]>) {
+    /// Execute instructions. Buffers owned by the instructions are moved out
+    /// (never copied) before the instruction vector is reused.
+    fn execute(&mut self, instructions: &mut [Instruction], original: Option<&[u8]>) {
         for inst in instructions {
             match inst {
                 Instruction::PassOriginal => {
@@ -215,65 +330,203 @@ impl<'a> Runner<'a> {
                 }
                 Instruction::Drop => {}
                 Instruction::Send { bytes, .. } => {
-                    if let Err(e) = self.io.send(&bytes, true) {
+                    if let Err(e) = self.io.send(bytes, true) {
                         self.note_error(&format!("inject failed: {e}"));
                     }
                 }
                 Instruction::DohQuery { wire_query, original_packet } => {
-                    // DoH is a rare path; owning copies keep `execute` borrow-free.
-                    self.handle_doh(wire_query.clone(), original_packet.clone());
+                    let wire = std::mem::take(wire_query);
+                    let original = std::mem::take(original_packet);
+                    self.enqueue_doh(wire, original);
                 }
             }
         }
     }
 
-    fn handle_doh(&mut self, wire_query: Vec<u8>, original_packet: Vec<u8>) {
+    // -------------------------------------------------------------------
+    // DoH
+    // -------------------------------------------------------------------
+
+    /// Take ownership of a DNS query intercepted by the engine. A cached
+    /// answer is injected at once; otherwise the lookup goes to the workers
+    /// and the original packet is parked until the answer (or a failure)
+    /// arrives. Nothing here waits on the network.
+    fn enqueue_doh(&mut self, wire_query: Vec<u8>, original_packet: Vec<u8>) {
         let now_ms = self.shared.lock().unwrap_or_else(|e| e.into_inner()).now_ms();
         let Ok(query) = dns::parse_query(&wire_query) else {
-            let _ = self.io.send(&original_packet, true);
+            self.forward_original(&original_packet);
             return;
         };
-        let key = (query.qname.clone(), query.qtype);
+        let key: DohKey = (query.qname.clone(), query.qtype);
         // Cache hit: answer immediately from our own valid answer.
         if let Some(ips) = self.cache.get(&key, now_ms) {
             let payload = dns::build_response(&wire_query, &query, &ips, 60);
             if let Some(reply) = build_reply(&original_packet, &payload) {
-                let _ = self.io.send(&reply, false);
-                return;
+                if self.send_reply(&reply) {
+                    return;
+                }
+                // Reply could not be injected: fall through to the normal path.
             }
         }
-        match self.resolver.post(&wire_query) {
-            Ok(doh_wire) => {
-                if let Ok(resp) = dns::parse_response(&doh_wire) {
-                    if resp.rcode == 0 && !resp.ips.is_empty() && (query.qtype == dns::TYPE_A || query.qtype == dns::TYPE_AAAA) {
-                        self.cache.put(key, resp.ips.clone(), resp.min_ttl, now_ms);
+
+        // Identical query already in flight (a client retransmission): answer
+        // both from the same DoH result instead of resolving twice.
+        if let Some(pending) = self.pending.get_mut(&key) {
+            if pending.queries.len() < MAX_COALESCED_PER_QUERY {
+                pending.queries.push((wire_query, original_packet));
+                return;
+            }
+            self.forward_original(&original_packet);
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING_DOH {
+            // Saturated: do not hold more queries back, let them through.
+            self.forward_original(&original_packet);
+            return;
+        }
+        let timeout_ms = self.shared.lock().unwrap_or_else(|e| e.into_inner()).config.doh.timeout_ms as u64;
+        let job = (key.clone(), wire_query.clone());
+        if self.doh_jobs.send(job).is_err() {
+            // Workers are gone (only after the runner is being torn down).
+            self.forward_original(&original_packet);
+            return;
+        }
+        self.pending.insert(
+            key,
+            PendingDoh { queries: vec![(wire_query, original_packet)], query, timeout_ms, queued_at: Instant::now() },
+        );
+    }
+
+    /// Deliver finished DoH answers and release queries that have waited too
+    /// long. Called before every packet and on every capture timeout, so it
+    /// must be cheap when nothing is pending.
+    fn poll_doh(&mut self) {
+        if self.pending.is_empty() {
+            // Still drain in case a late result for an expired query arrived.
+            while self.doh_results.try_recv().is_ok() {}
+            return;
+        }
+        loop {
+            match self.doh_results.try_recv() {
+                Ok((key, result)) => {
+                    if let Some(pending) = self.pending.remove(&key) {
+                        self.finish_doh(pending, result);
                     }
                 }
-                match dns::adapt_doh_response(&wire_query, &query, &doh_wire) {
-                    Some(payload) => {
-                        let payload = pad_dns_payload(&wire_query, payload);
-                        if let Some(reply) = build_reply(&original_packet, &payload) {
-                            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.doh_ok += 1;
-                            let _ = &mut guard;
-                            drop(guard);
-                            match self.io.send(&reply, false) {
-                                Ok(()) => return,
-                                Err(e) => self.note_error(&format!("DoH reply inject failed: {e}")),
-                            }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        let now = Instant::now();
+        let grace = self.expiry_grace_ms;
+        let expired: Vec<DohKey> = self.pending.iter().filter(|(_, p)| p.expired(now, grace)).map(|(k, _)| k.clone()).collect();
+        for key in expired {
+            if let Some(pending) = self.pending.remove(&key) {
+                self.expire_doh(pending);
+            }
+        }
+    }
+
+    fn finish_doh(&mut self, pending: PendingDoh, result: Result<Vec<u8>, String>) {
+        let now_ms = self.shared.lock().unwrap_or_else(|e| e.into_inner()).now_ms();
+        match result {
+            Ok(doh_wire) => {
+                if let Ok(resp) = dns::parse_response(&doh_wire) {
+                    if resp.rcode == 0 && !resp.ips.is_empty() && (pending.query.qtype == dns::TYPE_A || pending.query.qtype == dns::TYPE_AAAA) {
+                        self.cache.put((pending.query.qname.clone(), pending.query.qtype), resp.ips.clone(), resp.min_ttl, now_ms);
+                    }
+                }
+                // One answer per parked copy: a coalesced retransmission can
+                // carry another transaction id, so each is adapted separately.
+                let mut replies: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(pending.queries.len());
+                for (wire, original) in &pending.queries {
+                    let Ok(query) = dns::parse_query(wire) else { continue };
+                    if let Some(payload) = dns::adapt_doh_response(wire, &query, &doh_wire) {
+                        if let Some(reply) = build_reply(original, &payload) {
+                            replies.push((reply, original.clone()));
                         }
                     }
-                    None => {}
+                }
+                if replies.len() == pending.queries.len() && !replies.is_empty() {
+                    let mut all_sent = true;
+                    for (reply, _) in &replies {
+                        all_sent &= self.send_reply(reply);
+                    }
+                    if all_sent {
+                        self.shared.lock().unwrap_or_else(|e| e.into_inner()).doh_ok += pending.queries.len() as u64;
+                        return;
+                    }
                 }
             }
             Err(e) => {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.doh_failed += 1;
-                guard.log.warn(&format!("DoH failed ({}): {e}", query.qname_for_log(&guard.config)));
+                guard.doh_failed += pending.queries.len() as u64;
+                guard.log.warn(&format!("DoH failed ({}): {e}", pending.query.qname_for_log(&guard.config)));
             }
         }
-        // Fallback: let the query continue to the system resolver untouched.
-        let _ = self.io.send(&original_packet, true);
+        // Fallback: let the queries continue to the system resolver untouched.
+        for (_, original) in pending.queries {
+            self.forward_original(&original);
+        }
+    }
+
+    /// A query that waited past the resolver timeout: the answer will not
+    /// come in time for the client, so release the original.
+    fn expire_doh(&mut self, pending: PendingDoh) {
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.doh_failed += pending.queries.len() as u64;
+            guard.log.warn(&format!("DoH timed out ({}): forwarding to the system resolver", pending.query.qname_for_log(&guard.config)));
+        }
+        for (_, original) in pending.queries {
+            self.forward_original(&original);
+        }
+    }
+
+    /// Shutdown path: nothing more can be injected after the handle closes.
+    fn release_pending_doh(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let n = pending.values().map(|p| p.queries.len()).sum::<usize>();
+        for p in pending.into_values() {
+            for (_, original) in p.queries {
+                self.forward_original(&original);
+            }
+        }
+        if n > 0 {
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).log.info(&format!("released {n} DNS query/queries still waiting for DoH"));
+        }
+    }
+
+    /// Inject a synthesised DNS reply towards the client. On failure the
+    /// caller falls back to forwarding the original query.
+    fn send_reply(&mut self, reply: &[u8]) -> bool {
+        match self.io.send(reply, false) {
+            Ok(()) => true,
+            Err(e) => {
+                self.note_error(&format!("DoH reply inject failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn forward_original(&mut self, original: &[u8]) {
+        let _ = self.io.send(original, true);
+    }
+
+    /// Test and diagnostic helper: pump DoH results until none are pending
+    /// or `timeout` elapses. Returns true when nothing is left pending.
+    pub fn settle_doh(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll_doh();
+            if self.pending.is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn note_error(&self, msg: &str) {
@@ -286,14 +539,6 @@ impl<'a> Runner<'a> {
 fn build_reply(original_packet: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     let info = packet::parse_packet(original_packet).ok()?;
     packet::build_udp_reply(&info, original_packet, payload)
-}
-
-/// Preserve the query's EDNS UDP payload size hint: if the client included an
-/// OPT record, DNS servers may send larger answers; otherwise responses are
-/// capped at 512 bytes. We always stay within 512 (answers are compact) so
-/// no padding is needed; kept as a hook for clarity.
-fn pad_dns_payload(_query: &[u8], payload: Vec<u8>) -> Vec<u8> {
-    payload
 }
 
 trait QnameForLog {
@@ -379,10 +624,12 @@ mod tests {
     }
 
     fn shared_with(include: &[&str], doh: bool) -> Arc<Mutex<Shared>> {
-        let mut cfg = Config::default();
-        cfg.include_domains = include.iter().map(|s| s.to_string()).collect();
-        cfg.doh.enabled = doh;
-        cfg.strategy = autotune::find_preset("fake_ttl_split").unwrap();
+        let cfg = Config {
+            include_domains: include.iter().map(|s| s.to_string()).collect(),
+            doh: dpi_core::config::DohConfig { enabled: doh, ..Default::default() },
+            strategy: autotune::find_preset("fake_ttl_split").unwrap(),
+            ..Config::default()
+        };
         let engine = Engine::new(&cfg);
         let log = Arc::new(Logger::memory());
         Arc::new(Mutex::new(Shared {
@@ -418,6 +665,8 @@ mod tests {
         {
             let mut runner = Runner::new(&mut io, shared.clone(), resolver.clone(), stop.clone());
             runner.process(&query_pkt);
+            // The lookup runs on a worker; wait for the answer to be delivered.
+            assert!(runner.settle_doh(Duration::from_secs(5)));
 
             assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
             assert!(rec.out.lock().unwrap().is_empty(), "intercepted query must not be forwarded to the poisoned resolver");
@@ -449,6 +698,7 @@ mod tests {
         {
             let mut runner = Runner::new(&mut io, shared.clone(), resolver.clone(), stop);
             runner.process(&query_pkt);
+            assert!(runner.settle_doh(Duration::from_secs(5)));
         }
         assert_eq!(*rec.out.lock().unwrap(), vec![query_pkt], "failed DoH must forward the original query");
         assert!(rec.inb.lock().unwrap().is_empty());
@@ -532,5 +782,169 @@ mod tests {
             c.put((format!("d{i}.example"), dns::TYPE_A), vec![], 60, 1000);
         }
         assert_eq!(c.len(), 16);
+    }
+
+    /// A resolver that blocks until the test releases it, like a slow or
+    /// unreachable DoH server.
+    struct GatedResolver {
+        calls: std::sync::atomic::AtomicU32,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl DohResolver for GatedResolver {
+        fn post(&self, wire_query: &[u8]) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // One token per call; no token means "the server never answers".
+            let _ = self.gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            let q = dns::parse_query(wire_query).unwrap();
+            Ok(dns::build_response(wire_query, &q, &[std::net::IpAddr::from([142, 250, 185, 78])], 120))
+        }
+    }
+
+    fn gated() -> (Arc<GatedResolver>, std::sync::mpsc::Sender<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Arc::new(GatedResolver { calls: 0.into(), gate: Mutex::new(rx) }), tx)
+    }
+
+    #[test]
+    fn slow_doh_does_not_block_other_packets() {
+        let shared = shared_with(&["youtube.com"], true);
+        let (resolver, gate) = gated();
+        let (mut io, rec) = MockIo::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let query_pkt = ipv4_udp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1), 5340, 53, &dns_query("www.youtube.com", dns::TYPE_A));
+        {
+            let mut runner = Runner::new(&mut io, shared.clone(), resolver.clone(), stop);
+            runner.process(&query_pkt);
+            assert_eq!(runner.pending_doh(), 1, "query is parked, not resolved inline");
+
+            // While DoH is blocked, an unrelated TCP packet flows straight through.
+            let syn = dpi_sim::packet::ipv4_tcp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(142, 250, 185, 78), 40001, 443, 1000, 0, dpi_core::packet::TCP_SYN, &[]);
+            runner.process(&syn);
+            assert_eq!(*rec.out.lock().unwrap(), vec![syn.clone()], "TCP must not wait for DoH");
+            assert!(rec.inb.lock().unwrap().is_empty(), "no DNS reply yet");
+            assert!(!rec.out.lock().unwrap().contains(&query_pkt), "query must not leak to the system resolver while DoH is pending");
+
+            // The server answers: exactly one reply, the query is never forwarded.
+            let _ = gate.send(());
+            assert!(runner.settle_doh(Duration::from_secs(5)));
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(rec.inb.lock().unwrap().len(), 1);
+            assert_eq!(shared.lock().unwrap().doh_ok, 1);
+            assert!(!rec.out.lock().unwrap().contains(&query_pkt));
+        }
+    }
+
+    #[test]
+    fn retransmissions_are_coalesced_into_one_lookup() {
+        let shared = shared_with(&["youtube.com"], true);
+        let (resolver, gate) = gated();
+        let (mut io, rec) = MockIo::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        // Same name and type, different source port: a client retransmission.
+        let q1 = ipv4_udp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1), 5341, 53, &dns_query("www.youtube.com", dns::TYPE_A));
+        let q2 = ipv4_udp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1), 5342, 53, &dns_query("www.youtube.com", dns::TYPE_A));
+        {
+            let mut runner = Runner::new(&mut io, shared.clone(), resolver.clone(), stop);
+            runner.process(&q1);
+            runner.process(&q2);
+            assert_eq!(runner.pending_doh(), 1, "identical queries share one lookup");
+            let _ = gate.send(());
+            assert!(runner.settle_doh(Duration::from_secs(5)));
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+            // Each parked copy gets its own reply, addressed to its own socket.
+            let replies = rec.inb.lock().unwrap().clone();
+            assert_eq!(replies.len(), 2);
+            let ports: Vec<u16> = replies.iter().map(|r| packet::parse_packet(r).unwrap().dst_port).collect();
+            assert_eq!(ports, vec![5341, 5342]);
+            assert!(rec.out.lock().unwrap().is_empty());
+            assert_eq!(shared.lock().unwrap().doh_ok, 2);
+        }
+    }
+
+    #[test]
+    fn pending_doh_table_is_bounded() {
+        let shared = shared_with(&["youtube.com"], true);
+        let (resolver, gate) = gated();
+        let (mut io, rec) = MockIo::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut runner = Runner::new(&mut io, shared.clone(), resolver.clone(), stop);
+            // One distinct name per query so each needs its own lookup.
+            let mut overflow = Vec::new();
+            for i in 0..(MAX_PENDING_DOH + 5) as u16 {
+                let name = format!("h{i}.youtube.com");
+                let q = ipv4_udp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1), 5350 + i, 53, &dns_query(&name, dns::TYPE_A));
+                runner.process(&q);
+                if i >= MAX_PENDING_DOH as u16 {
+                    overflow.push(q);
+                }
+            }
+            assert_eq!(runner.pending_doh(), MAX_PENDING_DOH);
+            // Queries beyond the bound are never held back.
+            assert_eq!(*rec.out.lock().unwrap(), overflow, "only the overflow is forwarded");
+            for _ in 0..MAX_PENDING_DOH {
+                let _ = gate.send(());
+            }
+            assert!(runner.settle_doh(Duration::from_secs(5)));
+            assert_eq!(rec.inb.lock().unwrap().len(), MAX_PENDING_DOH);
+            assert_eq!(*rec.out.lock().unwrap(), overflow);
+        }
+    }
+
+    #[test]
+    fn unanswered_doh_expires_and_forwards_the_original() {
+        let cfg = Config {
+            include_domains: vec!["youtube.com".into()],
+            doh: dpi_core::config::DohConfig { enabled: true, timeout_ms: 50, ..Default::default() },
+            ..Config::default()
+        };
+        let engine = Engine::new(&cfg);
+        let shared = Arc::new(Mutex::new(Shared {
+            engine,
+            config: cfg,
+            log: Arc::new(Logger::memory()),
+            network_id: "test-net".into(),
+            started: Instant::now(),
+            last_error: None,
+            running: true,
+            windivert_version: "test".into(),
+            doh_ok: 0,
+            doh_failed: 0,
+            busy: None,
+        }));
+        let (resolver, _gate_never_opened) = gated();
+        let (mut io, rec) = MockIo::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let query_pkt = ipv4_udp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1), 5390, 53, &dns_query("www.youtube.com", dns::TYPE_A));
+        {
+            let mut runner = Runner::new(&mut io, shared.clone(), resolver, stop);
+            runner.expiry_grace_ms = 20;
+            runner.process(&query_pkt);
+            assert_eq!(runner.pending_doh(), 1);
+            let t0 = Instant::now();
+            assert!(runner.settle_doh(Duration::from_secs(5)), "expired query must be released");
+            assert!(t0.elapsed() < Duration::from_millis(2_000), "expiry must follow the configured timeout, not the resolver's");
+            assert_eq!(*rec.out.lock().unwrap(), vec![query_pkt], "original released untouched");
+            assert!(rec.inb.lock().unwrap().is_empty());
+            assert_eq!(shared.lock().unwrap().doh_failed, 1);
+        }
+    }
+
+    #[test]
+    fn shutdown_releases_parked_queries() {
+        let shared = shared_with(&["youtube.com"], true);
+        let (resolver, _gate) = gated();
+        let (mut io, rec) = MockIo::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let query_pkt = ipv4_udp(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1), 5391, 53, &dns_query("www.youtube.com", dns::TYPE_A));
+        {
+            let mut runner = Runner::new(&mut io, shared.clone(), resolver, stop);
+            runner.process(&query_pkt);
+            assert_eq!(runner.pending_doh(), 1);
+            runner.release_pending_doh();
+            assert_eq!(runner.pending_doh(), 0);
+            assert_eq!(*rec.out.lock().unwrap(), vec![query_pkt], "a parked query must not vanish with the handle");
+        }
     }
 }

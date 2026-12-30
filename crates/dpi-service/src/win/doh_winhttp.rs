@@ -9,43 +9,44 @@ use crate::doh::DohResolver;
 
 pub struct WinHttpDoh {
     url: String,
+    /// Per-phase timeout (resolve, connect, send, receive) in milliseconds.
+    timeout_ms: u32,
 }
 
 impl WinHttpDoh {
-    pub fn new(url: String) -> Self {
-        Self { url }
+    pub fn new(url: String, timeout_ms: u32) -> Self {
+        Self { url, timeout_ms: timeout_ms.clamp(500, 10_000) }
     }
 
     fn post_inner(&self, wire_query: &[u8]) -> Result<Vec<u8>, String> {
-        let (host, _port, _path) = crate::doh::https_parts(&self.url).ok_or_else(|| "invalid DoH URL".to_string())?;
+        // The endpoint's host, port and path all come from the configured
+        // URL; only HTTPS is accepted.
+        let (host, port, path) = crate::doh::https_parts(&self.url).ok_or_else(|| "invalid DoH URL".to_string())?;
         let session = unsafe { (w::WinHttpOpen)(w::AGENT_W(), w::ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0) };
         if session.is_null() {
             return Err(format!("WinHttpOpen failed: {}", std::io::Error::last_os_error()));
         }
         let result = (|| -> Result<Vec<u8>, String> {
-            // 10 s connect, 10 s send, 10 s receive.
+            let t = self.timeout_ms as i32;
             unsafe {
-                w::WinHttpSetTimeouts(session, 10_000, 10_000, 10_000, 10_000);
+                (w::WinHttpSetTimeouts)(session, t, t, t, t);
             }
-            let wurl = wide(&self.url);
             let whost = wide(&host);
-            let connect = unsafe { (w::WinHttpConnect)(session, wide_ptr(&whost), 443, 0) };
+            let connect = unsafe { (w::WinHttpConnect)(session, whost.as_ptr(), port, 0) };
             if connect.is_null() {
                 return Err(format!("WinHttpConnect failed: {}", std::io::Error::last_os_error()));
             }
             let verb = wide("POST");
-            let path = wide("/dns-query");
+            let wpath = wide(&path);
             let accept = wide("application/dns-message");
             // WinHttpOpenRequest wants a NULL-terminated array of pointers.
-            // A NULL entry (end of list) makes WinHTTP send "*/*".
             let accept_ptrs: [*const u16; 2] = [accept.as_ptr(), std::ptr::null()];
-            let content_type = wide("application/dns-message");
             let headers = wide("Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n");
             let request = unsafe {
                 (w::WinHttpOpenRequest)(
                     connect,
                     verb.as_ptr(),
-                    path.as_ptr(),
+                    wpath.as_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
                     accept_ptrs.as_ptr(),
@@ -53,18 +54,19 @@ impl WinHttpDoh {
                 )
             };
             if request.is_null() {
-                unsafe { (w::WinHttpCloseHandle)(connect) };
                 return Err(format!("WinHttpOpenRequest failed: {}", std::io::Error::last_os_error()));
             }
-            let mut body = wire_query.to_vec();
+            // WinHTTP only reads the body; the cast avoids a copy of the query.
+            let body = wire_query.as_ptr() as *mut c_void;
+            let body_len = wire_query.len() as u32;
             let sent = unsafe {
                 (w::WinHttpSendRequest)(
                     request,
                     headers.as_ptr(),
                     (-1i32) as u32, // -1L: length computed from string
-                    body.as_mut_ptr() as *mut c_void,
-                    body.len() as u32,
-                    body.len() as u32,
+                    body,
+                    body_len,
+                    body_len,
                     0,
                 )
             };
@@ -105,7 +107,6 @@ impl WinHttpDoh {
                 (w::WinHttpCloseHandle)(request);
                 (w::WinHttpCloseHandle)(connect);
             }
-            let _ = (content_type, wurl);
             if status != 200 {
                 return Err(format!("DoH server returned HTTP {status}"));
             }
@@ -118,12 +119,8 @@ impl WinHttpDoh {
 
 impl DohResolver for WinHttpDoh {
     fn post(&self, wire_query: &[u8]) -> Result<Vec<u8>, String> {
-        // Blocking call; invoked on a dedicated worker thread by the engine
-        // loop, with a timeout enforced by WinHTTP.
+        // Blocking call; runs on one of the runner's DoH worker threads, with
+        // every phase bounded by the configured timeout.
         self.post_inner(wire_query)
     }
-}
-
-fn wide_ptr(v: &[u16]) -> *const u16 {
-    v.as_ptr()
 }

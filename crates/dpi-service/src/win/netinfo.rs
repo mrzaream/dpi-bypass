@@ -46,7 +46,7 @@ fn default_route() -> Option<(String, u32)> {
         if ret != ERROR_INSUFFICIENT_BUFFER && ret != NO_ERROR {
             return None;
         }
-        if size < 4 || size > 4 * 1024 * 1024 {
+        if !(4..=4 * 1024 * 1024).contains(&size) {
             return None;
         }
         let mut buf = vec![0u8; size as usize];

@@ -11,9 +11,17 @@ pub fn normalize_host(host: &str) -> String {
     h.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn pattern_matches(pattern: &str, host: &str) -> bool {
+/// Normalise a rule pattern once, when the rule set is built: lowercase,
+/// trimmed, without a trailing dot. Matching then allocates nothing.
+fn normalize_pattern(pattern: &str) -> String {
     let p = pattern.trim().to_ascii_lowercase();
-    let p = p.trim_end_matches('.');
+    p.trim_end_matches('.').to_string()
+}
+
+/// `pattern` must already be in the form produced by [`normalize_pattern`]
+/// and `host` in the form produced by [`normalize_host`].
+fn pattern_matches(pattern: &str, host: &str) -> bool {
+    let p = pattern;
     if p.is_empty() {
         return false;
     }
@@ -36,23 +44,42 @@ pub struct DomainRules {
 
 impl DomainRules {
     pub fn new(include: &[String], exclude: &[String]) -> Self {
-        Self { include: include.to_vec(), exclude: exclude.to_vec() }
+        Self {
+            include: include.iter().map(|p| normalize_pattern(p)).collect(),
+            exclude: exclude.iter().map(|p| normalize_pattern(p)).collect(),
+        }
     }
 
     /// True if traffic for this host should be processed by the strategy engine.
     /// Exclusions always win. An empty include list means "all hosts".
     pub fn is_included(&self, host: &str) -> bool {
-        let h = normalize_host(host);
-        if h.is_empty() {
+        self.is_included_normalized(&normalize_host(host))
+    }
+
+    /// Same as [`DomainRules::is_included`] for a host that is already
+    /// lowercase, without port and without trailing dot (the form every
+    /// parser in this crate produces), so no copy of it is made.
+    pub fn is_included_normalized(&self, host: &str) -> bool {
+        if host.is_empty() {
             return false;
         }
-        if self.exclude.iter().any(|p| pattern_matches(p, &h)) {
+        if self.exclude.iter().any(|p| pattern_matches(p, host)) {
             return false;
         }
         if self.include.is_empty() {
             return true;
         }
-        self.include.iter().any(|p| pattern_matches(p, &h))
+        self.include.iter().any(|p| pattern_matches(p, host))
+    }
+
+    /// True when no include/exclude list restricts anything, i.e. traffic
+    /// whose host name could not be parsed may still be processed.
+    pub fn allows_unknown(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    pub fn has_include_list(&self) -> bool {
+        !self.include.is_empty()
     }
 }
 
@@ -91,14 +118,3 @@ mod tests {
     }
 }
 
-impl DomainRules {
-    /// True when no include/exclude list restricts anything, i.e. traffic
-    /// whose host name could not be parsed may still be processed.
-    pub fn allows_unknown(&self) -> bool {
-        self.include.is_empty() && self.exclude.is_empty()
-    }
-
-    pub fn has_include_list(&self) -> bool {
-        !self.include.is_empty()
-    }
-}

@@ -155,11 +155,13 @@ mod tests {
 
     #[test]
     fn sanitize_clamps() {
-        let mut c = Config::default();
-        c.max_flows = 1;
-        c.hold_timeout_ms = 5;
-        c.decoy_host = "bad host".into();
-        c.doh.url = "http://insecure".into();
+        let c = Config {
+            max_flows: 1,
+            hold_timeout_ms: 5,
+            decoy_host: "bad host".into(),
+            doh: DohConfig { url: "http://insecure".into(), ..DohConfig::default() },
+            ..Config::default()
+        };
         let c = c.sanitized();
         assert_eq!(c.max_flows, 64);
         assert_eq!(c.hold_timeout_ms, 50);

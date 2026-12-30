@@ -87,9 +87,7 @@ mod tests {
     fn save_and_load_roundtrip() {
         let dir = temp_dir("store2");
         let store = ConfigStore::new(&dir);
-        let mut c = Config::default();
-        c.quic_block = false;
-        c.exclude_domains = vec!["bank.example".into()];
+        let c = Config { quic_block: false, exclude_domains: vec!["bank.example".into()], ..Config::default() };
         store.save(&c).unwrap();
         let back = store.load();
         assert_eq!(back, c.sanitized());

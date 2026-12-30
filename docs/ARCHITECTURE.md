@@ -91,7 +91,10 @@ every action uses the engine's own bounds.
 - Injection uses `WinDivertSend` with an address built by us: `Outbound` set for
   network-bound packets, clear for the inbound answers we synthesise (DNS
   replies), `IPv6` derived from the packet's version nibble, and the `Impostor`
-  bit set.
+  bit set. Note WinDivert's documented behaviour for impostor packets: it
+  decrements `ip.TTL` / `ipv6.HopLimit` by one before reinjection, so a decoy
+  built with `LowTtl(4)` is on the wire with TTL 3 (real segments are
+  unaffected in practice).
 - **Checksums**: the address's checksum bits are left at 0 so WinDivert passes
   our bytes as-is; the engine computes truthful IPv4/TCP/UDP checksums for
   every packet it builds and writes a deliberately *wrong* TCP checksum into
@@ -212,7 +215,37 @@ certificates, no proxy settings; the OS TCP stack is untouched.
 - flow table ≤ `max_flows` (64..8192), held payload bytes ≤ `max_hold_segments`
   (1..24) segments per flow, timers ≤ 2000 ms.
 - events ring 256, injection tracker 4096 fingerprints.
-- one packet buffer reused; no per-packet heap growth beyond the instructions.
+- one packet buffer reused; a packet on a decided flow allocates nothing.
+- per-packet log lines are aggregated: with domain logging off, `FlowExcluded`
+  is reported as a count per second and `QuicDropped` as one line per second
+  with the number of drops, so browsers' QUIC traffic cannot flood the log.
+  `EngineStats` counters stay exact.
+
+### Performance model
+
+`cargo run --release -p dpi-sim --example hotpath` measures the engine offline.
+Reference figures (2 vCPU cloud VM, this source tree):
+
+| Path | Cost | What it is |
+|---|---|---|
+| decided flow | ~45 ns/packet | header parse, tracker lookup, flow lookup; no allocation |
+| decide | ~1.9 µs/flow | hold + parse + plan + build/inject 3 packets, once per connection |
+
+Both are orders of magnitude below WinDivert's own kernel/user transition per
+packet, so the engine is not the throughput limit. The implementation choices
+that matter here:
+
+- The flow table is keyed by a packed 40-byte `Copy` tuple and hashed with a
+  keyed word hasher (the multiplier is the per-engine secret); SipHash over a
+  nested `(IpAddr, u16, IpAddr, u16, u8)` cost more than the rest of the path.
+- The injection fingerprint and the location key are word-at-a-time hashes
+  (eight bytes per step); the previous byte-wise FNV chain needed ~440 ns for
+  a 300-byte packet, now ~70 ns.
+- Checksums are summed eight bytes at a time; the result is identical to the
+  byte-wise definition (unit-tested against it).
+- Held segments, planned segments and built packets are moved, never cloned;
+  a complete ClientHello is parsed exactly once per flow; the decoy
+  ClientHello is assembled in one buffer.
 
 ## 5. Service pipeline (`dpi-service`)
 
@@ -223,14 +256,18 @@ certificates, no proxy settings; the OS TCP stack is untouched.
   log them (domains only if `log_domains`) → execute instructions.
 - `Instruction::DohQuery`: the runner owns a bounded TTL cache (`DohCache`, up to
   `doh.cache_entries`). Cache hit → build an inbound reply from the cached
-  addresses immediately. Miss → `resolver.post(wire)` (WinHTTP, POST
-  `application/dns-message`, 10 s timeouts, 4 KiB response cap) → adapt the
-  answer (see below) → inject an inbound UDP reply and drop the original. On
-  failure it forwards the original query untouched and increments `doh_failed`.
-  A dedicated thread is not needed: a DoH round trip blocks this flow's packet
-  for up to a few seconds, and WinDivert's queue absorbs bursts; the queue time
-  parameter gives packets 2 s before automatic drop. (To be tuned on real
-  hardware; see "Known risks".)
+  addresses immediately. Miss → the original query is parked in a bounded
+  table (64 entries) and the lookup is handed to a pool of three DoH worker
+  threads (`resolver.post(wire)`: WinHTTP, POST `application/dns-message`,
+  every phase bounded by `doh.timeout_ms`, 4 KiB response cap). **The capture
+  thread never waits on DoH.** Before each packet and on each capture timeout
+  the runner delivers finished answers (adapted as below, injected as an
+  inbound UDP reply) and releases originals whose lookup failed or has been
+  pending past `doh.timeout_ms` + 1.5 s (`doh_failed`, original forwarded
+  untouched). Retransmissions of a query already in flight are coalesced onto
+  the same lookup and each gets its own reply; queries beyond the bound are
+  forwarded immediately rather than held. On shutdown every parked query is
+  released before the WinDivert handle closes.
 - `dns::adapt_doh_response`: for A/AAAA queries the answer set is rebuilt as a
   compact, fresh response (client's transaction ID, TTL clamped 30–300 s),
   which also normalises the response so poisoned/forged answer sections cannot
@@ -301,7 +338,9 @@ If there is no default route it is `no-default-route`.
   Writes are atomic (temp + rename). `Config::sanitized()` clamps every numeric
   field and repairs invalid strings on load and before save.
 - `dpi-bypass.log`: UTC ISO-8601 lines, rotated to `.log.1` at 1 MiB. A
-  400-line ring backs the GUI's log view. Domain names are included only when
+  400-line ring backs the GUI's log view. Each line is built once and moved
+  into the ring after it is written; the rotation bound is tracked in memory
+  instead of a `metadata()` call per line. Domain names are included only when
   `log_domains` is true; the engine itself strips them from events otherwise,
   so they never reach the logger.
 
@@ -309,7 +348,9 @@ If there is no default route it is `no-default-route`.
 
 Service: SCM/main thread (dispatcher → `run_stack`), the capture loop runs on
 that same service thread, `MAX_CLIENTS` (8) pipe acceptor threads block in
-`ConnectNamedPipe`/`ReadFile`, plus a short-lived worker thread per Auto-tune /
+`ConnectNamedPipe`/`ReadFile`, three DoH worker threads resolve intercepted DNS
+queries (results are delivered by the capture loop, which is the only thread
+that injects packets), plus a short-lived worker thread per Auto-tune /
 Diagnose (they are synchronous within their pipe thread, so up to 8 at once is
 the hard bound). The GUI worker is one thread per slow request, serialised by a
 `worker_running` flag.
@@ -334,9 +375,11 @@ started so the GUI shows the error, and the engine stays in pass-through.
   every preset through it and assert both the blocked baseline and the bypass.
 - The service's `Runner` and `Control` are exercised on the host with mock IO,
   a mock DoH resolver and a fake network probe: the DoH path (interception,
-  cache, fallback), Auto-tune (ranking, saving, no-success and unresolvable
-  cases), diagnostics (findings + engine-state restoration) and config
-  persistence are covered without Windows.
+  cache, fallback, a lookup that never blocks other packets, coalesced
+  retransmissions, the bounded pending table, timeout fallback and release on
+  shutdown), Auto-tune (ranking, saving, no-success and unresolvable cases),
+  diagnostics (findings + engine-state restoration) and config persistence
+  are covered without Windows.
 - Windows-only code (FFI, pipe, SCM, Win32 window) is type-checked with
   `cargo check --target x86_64-pc-windows-gnu` and must be validated on Windows.
 
@@ -344,11 +387,10 @@ started so the GUI shows the error, and the engine stays in pass-through.
 
 - Overlapped `WinDivertRecvEx` semantics and whether a 40 ms wait tick is
   enough for the hold timer precision.
-- DoH latency inside the capture thread: a slow DoH server delays other
-  captured packets in the queue for the duration of one request (bounded by
-  WinHTTP's 10 s receive timeout and the 2 s queue time). Moving DoH onto a
-  worker thread with an asynchronous reply is the natural next step if auto-tune
-  or real browsing shows timeouts.
+- DoH now runs off the capture thread, so a slow or blocked DoH server only
+  costs DNS latency. Each lookup still opens a fresh WinHTTP session (a TLS
+  handshake per query); reusing the session would cut the typical answer time
+  and is the next improvement if `doh.timeout_ms` proves tight in practice.
 - Some Windows configurations (third-party LSP/firewall drivers) can stack with
   WinDivert; injection errors are logged as "inject failed".
 - The actual middleboxes on the user's line: which strategy wins is what

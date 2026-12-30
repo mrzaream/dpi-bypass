@@ -124,7 +124,7 @@ pub fn parse_client_hello(payload: &[u8]) -> Result<ClientHelloInfo, TlsError> {
         return Err(TlsError::NotTls);
     }
     let hs_len = be24(payload, 6).ok_or(TlsError::Incomplete)?;
-    if hs_len < 38 || hs_len > 131072 {
+    if !(38..=131072).contains(&hs_len) {
         return Err(TlsError::Invalid);
     }
     if 9 + hs_len > rec_end {
@@ -233,6 +233,7 @@ pub fn valid_hostname(host: &str) -> bool {
 pub struct SplitMix64(pub u64);
 
 impl SplitMix64 {
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
@@ -259,93 +260,101 @@ fn push_ext(out: &mut Vec<u8>, etype: u16, data: &[u8]) {
 
 /// Build a syntactically valid TLS 1.3-capable ClientHello with the given SNI.
 /// Used for decoys only; the random and key-share bytes are pseudo-random.
+///
+/// The message is assembled in a single buffer (one allocation) with the
+/// record and handshake lengths patched in at the end.
 pub fn build_client_hello(sni: &str, seed: u64) -> Vec<u8> {
     let mut rng = SplitMix64(seed ^ 0x5eed_1234_abcd_ef01);
-    let mut body = Vec::with_capacity(512);
+    let host = sni.as_bytes();
 
-    // legacy_version = TLS 1.2
-    body.extend_from_slice(&[0x03, 0x03]);
+    // Extensions, in wire order. Fixed sizes except for the SNI.
+    const EC_POINT_FORMATS: &[u8] = &[0x01, 0x00];
+    const SUPPORTED_GROUPS: &[u8] = &[0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19];
+    const SIGNATURE_ALGORITHMS: &[u8] = &[
+        0x00, 0x10, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01,
+    ];
+    const ALPN: &[u8] = &[0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const SUPPORTED_VERSIONS: &[u8] = &[0x04, 0x03, 0x04, 0x03, 0x03];
+    const PSK_KEY_EXCHANGE_MODES: &[u8] = &[0x02, 0x01, 0x01];
+
+    let exts_len = (4 + 5 + host.len()) // server_name
+        + (4 + EC_POINT_FORMATS.len())
+        + (4 + SUPPORTED_GROUPS.len())
+        + (4 + SIGNATURE_ALGORITHMS.len())
+        + (4 + ALPN.len())
+        + 4 // session_ticket (empty)
+        + (4 + 6 + 32) // key_share: x25519
+        + (4 + SUPPORTED_VERSIONS.len())
+        + (4 + PSK_KEY_EXCHANGE_MODES.len());
+    let body_len = 2 + 32 // legacy_version, random
+        + 1 + 32 // session id
+        + 2 + 32 // cipher suites (16)
+        + 2 // compression methods
+        + 2 + exts_len;
+    let mut out = Vec::with_capacity(5 + 4 + body_len);
+
+    // Record header (length patched below).
+    out.extend_from_slice(&[TLS_RECORD_HANDSHAKE, 0x03, 0x01, 0x00, 0x00]);
+    // Handshake header: ClientHello(1), length patched below.
+    out.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+
+    // legacy_version = TLS 1.2, random, session id (32 bytes, like Chrome).
     let mut random = [0u8; 32];
     rng.fill(&mut random);
-    body.extend_from_slice(&random);
-
-    // Session id (32 bytes, middle-endian-ish timestamp like Chrome).
-    body.push(32);
     let mut sid = [0u8; 32];
     rng.fill(&mut sid);
-    body.extend_from_slice(&sid);
+    let mut key = [0u8; 32];
+    rng.fill(&mut key);
+
+    out.extend_from_slice(&[0x03, 0x03]);
+    out.extend_from_slice(&random);
+    out.push(32);
+    out.extend_from_slice(&sid);
 
     // Cipher suites.
     let suites: [u16; 16] = [
-        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
-        0x009c, 0x009d, 0x002f, 0x0035, 0x000a,
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f,
+        0x0035, 0x000a,
     ];
-    body.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
+    out.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
     for s in suites {
-        body.extend_from_slice(&s.to_be_bytes());
+        out.extend_from_slice(&s.to_be_bytes());
     }
     // Compression methods: null.
-    body.extend_from_slice(&[0x01, 0x00]);
+    out.extend_from_slice(&[0x01, 0x00]);
 
-    let mut exts = Vec::with_capacity(256);
-
-    // SNI
-    let host = sni.as_bytes();
-    let mut sni_data = Vec::with_capacity(host.len() + 5);
-    sni_data.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
-    sni_data.push(0);
-    sni_data.extend_from_slice(&(host.len() as u16).to_be_bytes());
-    sni_data.extend_from_slice(host);
-    push_ext(&mut exts, 0x0000, &sni_data);
-
-    // ec_point_formats
-    push_ext(&mut exts, 0x000b, &[0x01, 0x00]);
-    // supported_groups
-    push_ext(&mut exts, 0x000a, &[0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19]);
-    // signature_algorithms
-    push_ext(
-        &mut exts,
-        0x000d,
-        &[
-            0x00, 0x10, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x08, 0x05, 0x05, 0x01,
-            0x08, 0x06, 0x06, 0x01,
-        ],
-    );
-    // ALPN: h2, http/1.1
-    push_ext(&mut exts, 0x0010, &[0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']);
+    out.extend_from_slice(&(exts_len as u16).to_be_bytes());
+    // server_name
+    out.extend_from_slice(&0x0000u16.to_be_bytes());
+    out.extend_from_slice(&((5 + host.len()) as u16).to_be_bytes());
+    out.extend_from_slice(&((3 + host.len()) as u16).to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    out.extend_from_slice(host);
+    push_ext(&mut out, 0x000b, EC_POINT_FORMATS);
+    push_ext(&mut out, 0x000a, SUPPORTED_GROUPS);
+    push_ext(&mut out, 0x000d, SIGNATURE_ALGORITHMS);
+    push_ext(&mut out, 0x0010, ALPN);
     // session_ticket (empty)
-    push_ext(&mut exts, 0x0023, &[]);
+    push_ext(&mut out, 0x0023, &[]);
     // key_share: x25519
-    let mut ks = Vec::with_capacity(38);
-    ks.extend_from_slice(&[0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
-    let mut key = [0u8; 32];
-    rng.fill(&mut key);
-    ks.extend_from_slice(&key);
-    push_ext(&mut exts, 0x0033, &ks);
-    // supported_versions: TLS 1.3, 1.2
-    push_ext(&mut exts, 0x002b, &[0x04, 0x03, 0x04, 0x03, 0x03]);
-    // psk_key_exchange_modes
-    push_ext(&mut exts, 0x002d, &[0x02, 0x01, 0x01]);
+    let mut ks = [0u8; 38];
+    ks[..6].copy_from_slice(&[0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    ks[6..].copy_from_slice(&key);
+    push_ext(&mut out, 0x0033, &ks);
+    push_ext(&mut out, 0x002b, SUPPORTED_VERSIONS);
+    push_ext(&mut out, 0x002d, PSK_KEY_EXCHANGE_MODES);
 
-    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
-    body.extend_from_slice(&exts);
-
-    // Handshake message.
-    let mut hs = Vec::with_capacity(body.len() + 4);
-    hs.push(0x01);
-    let hl = body.len();
-    hs.push(((hl >> 16) & 0xff) as u8);
-    hs.push(((hl >> 8) & 0xff) as u8);
-    hs.push((hl & 0xff) as u8);
-    hs.extend_from_slice(&body);
-
-    // TLS record.
-    let mut rec = Vec::with_capacity(hs.len() + 5);
-    rec.extend_from_slice(&[TLS_RECORD_HANDSHAKE, 0x03, 0x01]);
-    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
-    rec.extend_from_slice(&hs);
-    rec
+    debug_assert_eq!(out.len(), 5 + 4 + body_len, "ClientHello size formula drifted");
+    // Patch the handshake length (3 bytes) and the record length (2 bytes).
+    out[6] = ((body_len >> 16) & 0xff) as u8;
+    out[7] = ((body_len >> 8) & 0xff) as u8;
+    out[8] = (body_len & 0xff) as u8;
+    let rec_len = (4 + body_len) as u16;
+    out[3..5].copy_from_slice(&rec_len.to_be_bytes());
+    out
 }
+
 
 /// Same as `build_client_hello` but with an over-long or malformed SNI
 /// (used as an additional decoy variant that breaks naive DPI parsers).
@@ -381,6 +390,25 @@ mod tests {
         assert_eq!(&rec[r], b"www.youtube.com");
         assert_eq!(info.first_record_len, rec.len());
         assert_eq!(info.record_starts, vec![0]);
+    }
+
+    /// The decoy builder must stay byte-for-byte stable: its output is what the
+    /// simulated filter and the strategy tests were written against.
+    #[test]
+    fn client_hello_builder_golden() {
+        fn fnv(b: &[u8]) -> u64 {
+            b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+        }
+        for (host, seed, len, sum) in [
+            ("www.microsoft.com", 7u64, 262usize, 0x18e7_fcaf_3f2d_8e9fu64),
+            ("www.youtube.com", 42, 260, 0x41d8_7b56_b297_e7e3),
+            ("x.com", 0xdead_beef, 250, 0xf92f_748d_1bb4_63d0),
+        ] {
+            let v = build_client_hello(host, seed);
+            assert_eq!(v.len(), len, "length for {host}");
+            assert_eq!(fnv(&v), sum, "content for {host}/{seed}");
+            assert_eq!(parse_client_hello(&v).unwrap().sni.as_deref(), Some(host));
+        }
     }
 
     #[test]

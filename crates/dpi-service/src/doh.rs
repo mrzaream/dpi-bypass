@@ -33,7 +33,7 @@ pub fn https_parts(url: &str) -> Option<(String, u16, String)> {
         }
         _ => (host_port, 443),
     };
-    if host.is_empty() || dpi_core::tls::valid_hostname(host) == false {
+    if host.is_empty() || !dpi_core::tls::valid_hostname(host) {
         return None;
     }
     if !path.starts_with('/') {

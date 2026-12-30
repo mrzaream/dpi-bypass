@@ -63,6 +63,7 @@ pub struct Control {
     pub probe: Arc<dyn NetProbe>,
     /// Applies the "start with Windows" setting (service start type). None in
     /// tests / on non-Windows builds.
+    #[allow(clippy::type_complexity)]
     pub set_start_with_windows: Option<Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>>,
     /// How many domains auto-tune / diagnostics will test at most.
     pub max_domains_per_run: usize,
@@ -101,10 +102,8 @@ impl Control {
         }
     }
 
-    fn status(&self) -> StatusInfo {
-        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        // Make sure the engine's suspended flag matches `running` even if a
-        // previous request was interrupted.
+    /// Snapshot of the shared state for `Status` responses.
+    fn status_info(guard: &Shared) -> StatusInfo {
         StatusInfo {
             running: guard.running,
             active_profile: guard.config.strategy.name.clone(),
@@ -116,19 +115,16 @@ impl Control {
         }
     }
 
+    fn status(&self) -> StatusInfo {
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        Self::status_info(&guard)
+    }
+
     fn set_running(&self, on: bool) -> Response {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.set_running(on);
         guard.log.info(if on { "bypass started" } else { "bypass stopped (pass-through)" });
-        Response::Status { status: StatusInfo {
-            running: guard.running,
-            active_profile: guard.config.strategy.name.clone(),
-            network_id: guard.network_id.clone(),
-            uptime_s: guard.started.elapsed().as_secs(),
-            stats: guard.engine.stats().clone(),
-            last_error: guard.last_error.clone(),
-            windivert_version: guard.windivert_version.clone(),
-        } }
+        Response::Status { status: Self::status_info(&guard) }
     }
 
     fn set_config(&self, incoming: dpi_core::Config) -> Response {
@@ -361,21 +357,29 @@ impl Control {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (guard.running, guard.config.strategy.clone())
         };
+        let active_name = active.name.clone();
         let (bypass_engaged, bypass_set) = match (running, target) {
-            (true, Some(ip)) => (true, self.probe_with_state(domain, ip, Some(active.clone()))),
+            (true, Some(ip)) => (true, self.probe_with_state(domain, ip, Some(active))),
             _ => (false, ProbeSet::default()),
         };
 
-        let report = ProbeReport { domain: domain.to_string(), dns, direct: direct_set, with_bypass: bypass_set, bypass_engaged };
+        let report = ProbeReport {
+            domain: domain.to_string(),
+            dns,
+            direct: direct_set,
+            with_bypass: bypass_set,
+            bypass_engaged,
+            active_profile: bypass_engaged.then_some(active_name),
+        };
         dpi_core::diagnostics::classify(&report)
     }
 
     /// Run TCP/TLS/QUIC probes while the engine passes the domain untouched
     /// (strategy None) or applies `strategy`.
     fn probe_with_state(&self, domain: &str, ip: IpAddr, strategy: Option<Strategy>) -> ProbeSet {
-        self.set_trial(domain, strategy.clone());
-        let name = strategy.as_ref().map(|s| s.name.as_str());
-        let (tcp, tls) = self.probe.tls_probe(domain, ip, name);
+        let name = strategy.as_ref().map(|s| s.name.as_str()).map(str::to_string);
+        self.set_trial(domain, strategy);
+        let (tcp, tls) = self.probe.tls_probe(domain, ip, name.as_deref());
         let quic = self.probe.quic_probe(ip);
         self.clear_trial();
         let _ = self.restore_engine_state();
@@ -420,7 +424,7 @@ mod tests {
 
     impl FakeProbe {
         fn new(good: &[&'static str]) -> Self {
-            Self { good: good.iter().map(|s| *s).collect(), seen: Mutex::new(Vec::new()), calls: AtomicU32::new(0) }
+            Self { good: good.to_vec(), seen: Mutex::new(Vec::new()), calls: AtomicU32::new(0) }
         }
     }
 
@@ -437,15 +441,14 @@ mod tests {
             }
             Ok(vec![IpAddr::from([142, 250, 185, 78])])
         }
-        fn tls_probe(&self, domain: &str, _ip: IpAddr, strategy: Option<&str>) -> (TcpOutcome, TlsOutcome) {
+        fn tls_probe(&self, _domain: &str, _ip: IpAddr, strategy: Option<&str>) -> (TcpOutcome, TlsOutcome) {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen.lock().unwrap().push(strategy.map(|s| s.to_string()));
-            let ok = strategy.map(|s| self.good.iter().any(|g| *g == s)).unwrap_or(false);
-            let _ = domain;
+            // A listed strategy gets through; anything else (including the
+            // direct probe) is reset after the ClientHello.
+            let ok = strategy.map(|s| self.good.contains(&s)).unwrap_or(false);
             if ok {
                 (TcpOutcome::Connected, TlsOutcome::ServerHello)
-            } else if strategy.is_none() {
-                (TcpOutcome::Connected, TlsOutcome::Reset)
             } else {
                 (TcpOutcome::Connected, TlsOutcome::Reset)
             }
@@ -463,9 +466,11 @@ mod tests {
     }
 
     fn control(dir: &std::path::Path, probe: Arc<dyn NetProbe>, include: &[&str]) -> Control {
-        let mut cfg = Config::default();
-        cfg.include_domains = include.iter().map(|s| s.to_string()).collect();
-        cfg.doh.enabled = false;
+        let cfg = Config {
+            include_domains: include.iter().map(|s| s.to_string()).collect(),
+            doh: dpi_core::config::DohConfig { enabled: false, ..Default::default() },
+            ..Config::default()
+        };
         let engine = Engine::new(&cfg);
         let log = Arc::new(Logger::memory());
         let shared = Arc::new(Mutex::new(Shared {

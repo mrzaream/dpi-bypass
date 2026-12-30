@@ -82,6 +82,7 @@ thread_local! {
 // Layout
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn ctl(hwnd: HWND, class: &str, text: &str, style: u32, id: i32, x: i32, y: i32, w: i32, h: i32) {
     let class_w = wide(class);
     let text_w = wide(text);
@@ -767,13 +768,15 @@ pub fn run() -> i32 {
     unsafe {
         let hinstance = ffi::GetModuleHandleW(std::ptr::null());
         let class_w = wide(CLASS_NAME);
-        let mut wc = ffi::WNDCLASSEXW::default();
-        wc.lpfnWndProc = Some(wndproc);
-        wc.hInstance = hinstance;
-        wc.hIcon = ffi::LoadIconW(0, int_resource(ffi::IDI_APPLICATION));
-        wc.hCursor = ffi::LoadCursorW(0, int_resource(ffi::IDC_ARROW));
-        wc.hbrBackground = (ffi::COLOR_BTNFACE + 1) as ffi::HBRUSH;
-        wc.lpszClassName = class_w.as_ptr();
+        let wc = ffi::WNDCLASSEXW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance,
+            hIcon: ffi::LoadIconW(0, int_resource(ffi::IDI_APPLICATION)),
+            hCursor: ffi::LoadCursorW(0, int_resource(ffi::IDC_ARROW)),
+            hbrBackground: (ffi::COLOR_BTNFACE + 1) as ffi::HBRUSH,
+            lpszClassName: class_w.as_ptr(),
+            ..ffi::WNDCLASSEXW::default()
+        };
         if ffi::RegisterClassExW(&wc) == 0 {
             message_box(0, "Could not register the window class.", "DPI Bypass", ffi::MB_OK | ffi::MB_ICONERROR);
             return 1;

@@ -54,11 +54,11 @@ jobs:
           & $svc verify
           if ($LASTEXITCODE -ne 0) { throw "dpi-service verify failed" }
 
-      - name: Upload DpiBypass-0.1.0-win64.zip
+      - name: Upload DpiBypass-0.2.0-win64.zip
         uses: actions/upload-artifact@v4
         with:
-          name: DpiBypass-0.1.0-win64
-          path: DpiBypass-0.1.0-win64.zip
+          name: DpiBypass-0.2.0-win64
+          path: DpiBypass-0.2.0-win64.zip
           if-no-files-found: error
 
       - name: Upload dist folder

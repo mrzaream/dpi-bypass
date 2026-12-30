@@ -215,7 +215,7 @@ impl DpiFilter {
         }
         let base = conn.base_seq.unwrap();
         let off_i = tcp.seq.wrapping_sub(base) as i32;
-        if off_i < 0 || off_i > 1_000_000 {
+        if !(0..=1_000_000).contains(&off_i) {
             // Far out of what the filter models (e.g. out-of-window decoys).
             return (true, None);
         }

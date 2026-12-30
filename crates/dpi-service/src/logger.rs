@@ -12,10 +12,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 const RING_CAP: usize = 400;
+/// Longest message kept, in characters.
+const MAX_LINE_CHARS: usize = 2000;
+
+/// Open log file plus the bytes written to it so far; the counter replaces a
+/// `metadata()` system call per line.
+struct OpenLog {
+    file: File,
+    written: u64,
+}
 
 pub struct Logger {
     path: Option<PathBuf>,
-    file: Mutex<Option<File>>,
+    file: Mutex<Option<OpenLog>>,
     ring: Mutex<VecDeque<String>>,
 }
 
@@ -31,38 +40,46 @@ impl Logger {
         Self { path: None, file: Mutex::new(None), ring: Mutex::new(VecDeque::with_capacity(RING_CAP)) }
     }
 
+    /// Append one line. The line is built once and then moved into the ring
+    /// after it has been written to the file; newlines inside `msg` are
+    /// replaced so every entry stays on one line, and long messages are cut
+    /// at a character boundary.
     pub fn log(&self, level: &str, msg: &str) {
-        // Keep each line single-line and bounded.
-        let clean: String = msg.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).take(2000).collect();
-        let line = format!("{} [{level}] {clean}", utc_timestamp());
-        {
-            let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-            if ring.len() >= RING_CAP {
-                ring.pop_front();
-            }
-            ring.push_back(line.clone());
+        let mut line = String::with_capacity(msg.len().min(2000) + 40);
+        line.push_str(&utc_timestamp());
+        line.push_str(" [");
+        line.push_str(level);
+        line.push_str("] ");
+        for c in msg.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).take(MAX_LINE_CHARS) {
+            line.push(c);
         }
+
         if let Some(path) = &self.path {
             let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 if let Some(parent) = path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                *guard = OpenOptions::new().create(true).append(true).open(path).ok();
+                *guard = OpenOptions::new().create(true).append(true).open(path).ok().map(|file| OpenLog { file, written: 0 });
             }
-            if let Some(file) = guard.as_mut() {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
-                // Rotate when the active file grows past the limit.
-                if let Ok(meta) = file.metadata() {
-                    if meta.len() > MAX_LOG_BYTES {
-                        *guard = None;
-                        let rotated = path.with_extension("log.1");
-                        let _ = fs::rename(path, &rotated);
-                    }
+            if let Some(open) = guard.as_mut() {
+                let _ = writeln!(open.file, "{line}");
+                // A failed write still counts: the bound is approximate by design.
+                open.written += line.len() as u64 + 1;
+                if open.written > MAX_LOG_BYTES {
+                    // Close first so the rename cannot race an open handle.
+                    *guard = None;
+                    let rotated = path.with_extension("log.1");
+                    let _ = fs::rename(path, &rotated);
                 }
             }
         }
+
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(line);
     }
 
     pub fn info(&self, msg: &str) {

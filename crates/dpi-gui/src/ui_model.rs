@@ -170,6 +170,12 @@ pub struct LogFollower {
     last_line: Option<String>,
 }
 
+impl Default for LogFollower {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LogFollower {
     pub fn new() -> Self {
         Self { last_line: None }
@@ -233,9 +239,11 @@ mod tests {
 
     #[test]
     fn form_roundtrip_preserves_settings() {
-        let mut cfg = Config::default();
-        cfg.include_domains = vec!["youtube.com".into(), "x.com".into()];
-        cfg.exclude_domains = vec!["mybank.com".into()];
+        let mut cfg = Config {
+            include_domains: vec!["youtube.com".into(), "x.com".into()],
+            exclude_domains: vec!["mybank.com".into()],
+            ..Config::default()
+        };
         cfg.doh.url = "https://dns.example/dns-query".into();
         cfg.quic_block = false;
         let mut form = form_from_config(&cfg);

@@ -263,31 +263,45 @@ pub fn build_fake_http(host: &str) -> Vec<u8> {
 /// `decoy_host` is the configured default decoy host name.
 pub fn plan(
     strategy: &Strategy,
-    payload: &mut Vec<u8>,
+    payload: &mut [u8],
     ctx: &PayloadContext,
     seed: u64,
     decoy_host: &str,
 ) -> Vec<PlannedSegment> {
+    plan_with_report(strategy, payload, ctx, seed, decoy_host).0
+}
+
+/// Same as [`plan`], additionally reporting whether any step rewrote
+/// `payload` in place. The engine uses that to tell a genuinely unchanged
+/// flow from one whose bytes were rewritten to the same length.
+pub fn plan_with_report(
+    strategy: &Strategy,
+    payload: &mut [u8],
+    ctx: &PayloadContext,
+    seed: u64,
+    decoy_host: &str,
+) -> (Vec<PlannedSegment>, bool) {
     let len = payload.len();
     if len == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    let mut payload_mutated = false;
 
     // 1. In-place transformations (before cuts are resolved; ranges unchanged).
     for step in &strategy.steps {
         if let Step::HttpHostVariation(spec) = step {
             if spec.case_variation {
                 if let Some(http) = &ctx.http {
-                    crate::http::apply_host_case_variation(payload, http, seed ^ 0x55aa_55aa);
+                    payload_mutated |= crate::http::apply_host_case_variation(payload, http, seed ^ 0x55aa_55aa);
                 }
             }
         }
     }
 
-    // 2. Collect cuts from all segmentation steps.
+    // 2. Collect cuts from all segmentation steps. Cut offsets are few; one
+    // heap buffer holds them, sorted and deduplicated once at the end.
     let mut cuts: Vec<usize> = Vec::new();
     let mut saw_cut_step = false;
-    let mut explicit_cuts: Vec<usize> = Vec::new();
     let mut reorder_reverse = false;
     let mut decoys_before: Vec<PlannedSegment> = Vec::new();
     let mut decoys_after: Vec<PlannedSegment> = Vec::new();
@@ -298,18 +312,18 @@ pub fn plan(
             Step::HttpHostVariation(_) => {}
             Step::Segment(spec) => {
                 saw_cut_step = true;
-                explicit_cuts.clear();
+                let before = cuts.len();
                 for c in &spec.cuts {
                     if let Some(off) = resolve_cut(c, ctx, len) {
                         cuts.push(off);
-                        explicit_cuts.push(off);
                     }
                 }
-                if explicit_cuts.is_empty() {
+                if cuts.len() == before {
+                    // No symbolic cut resolved (e.g. an SNI-relative cut on an
+                    // HTTP request): use the absolute fallback offsets.
                     for &off in &spec.fallback {
                         if off > 0 && off < len {
                             cuts.push(off);
-                            explicit_cuts.push(off);
                         }
                     }
                 }
@@ -320,22 +334,14 @@ pub fn plan(
                     if spec.cut_at_header_end && len > 5 {
                         cuts.push(5);
                     }
-                    if spec.cut_at_record_boundaries {
-                        if let Some(t) = &ctx.tls {
-                            for &st in t.record_starts.iter().skip(1) {
-                                if st > 0 && st < len {
-                                    cuts.push(st);
-                                }
-                            }
+                    if let Some(t) = &ctx.tls {
+                        if spec.cut_at_record_boundaries {
+                            cuts.extend(t.record_starts.iter().skip(1).copied().filter(|&st| st > 0 && st < len));
                         }
-                    }
-                    if spec.cut_at_record_mid {
-                        if let Some(t) = &ctx.tls {
-                            if t.first_record_len > 5 {
-                                let mid = 5 + (t.first_record_len - 5) / 2;
-                                if mid > 0 && mid < len {
-                                    cuts.push(mid);
-                                }
+                        if spec.cut_at_record_mid && t.first_record_len > 5 {
+                            let mid = 5 + (t.first_record_len - 5) / 2;
+                            if mid > 0 && mid < len {
+                                cuts.push(mid);
                             }
                         }
                     }
@@ -382,21 +388,17 @@ pub fn plan(
         }
     }
 
-    // 3. Build real segments.
+    // 3. Build real segments: the payload between consecutive boundaries
+    //    `[0, cut..., len]`.
     cuts.sort_unstable();
     cuts.dedup();
     cuts.retain(|&c| c > 0 && c < len);
-    let mut boundaries = Vec::with_capacity(cuts.len() + 2);
-    boundaries.push(0usize);
-    boundaries.extend_from_slice(&cuts);
-    boundaries.push(len);
 
-    let mut segments: Vec<PlannedSegment> = Vec::with_capacity(boundaries.len() - 1);
+    let total = cuts.len() + 1;
+    let mut segments: Vec<PlannedSegment> = Vec::with_capacity(total);
     let base_flags = ctx.flags & !(crate::packet::TCP_PSH | crate::packet::TCP_SYN | crate::packet::TCP_RST | crate::packet::TCP_FIN);
-    let total = boundaries.len() - 1;
-    for (i, w) in boundaries.windows(2).enumerate() {
-        let start = w[0];
-        let end = w[1];
+    let mut start = 0usize;
+    for (i, end) in cuts.iter().copied().chain(std::iter::once(len)).enumerate() {
         if end <= start {
             continue;
         }
@@ -416,6 +418,7 @@ pub fn plan(
             bad_checksum: false,
             decoy: false,
         });
+        start = end;
     }
     if reorder_reverse && segments.len() > 1 {
         segments.reverse();
@@ -425,7 +428,7 @@ pub fn plan(
     out.append(&mut decoys_before);
     out.append(&mut segments);
     out.append(&mut decoys_after);
-    out
+    (out, payload_mutated)
 }
 
 #[cfg(test)]

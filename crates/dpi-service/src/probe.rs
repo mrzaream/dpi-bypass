@@ -15,30 +15,31 @@ use dpi_core::{dns, tls};
 /// Resolve a hostname via the OS resolver. Returns all addresses (may be
 /// empty for NXDOMAIN). Uses port 443 to get the A/AAAA set.
 pub fn resolve_system(domain: &str, timeout: Duration) -> Result<Vec<IpAddr>, String> {
+    // `to_socket_addrs` has no timeout of its own, so it runs on a helper
+    // thread that is left to finish on its own if the caller gives up.
     let host = format!("{domain}:443");
     let (tx, rx) = std::sync::mpsc::channel();
-    let d = domain.to_string();
-    let h = host.clone();
     std::thread::spawn(move || {
-        let res = h.to_socket_addrs().map(|it| {
+        let res = host.to_socket_addrs().map(|it| {
             let mut v: Vec<IpAddr> = it.map(|s| s.ip()).collect();
+            v.sort_unstable();
             v.dedup();
             v
         });
         let _ = tx.send(res);
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok(ips)) => {
-            let _ = d;
-            Ok(ips)
-        }
+        Ok(Ok(ips)) => Ok(ips),
         Ok(Err(e)) => Err(format!("system resolver: {e}")),
         Err(_) => Err("system resolver timed out".into()),
     }
 }
 
+/// Callback that performs one DoH exchange for a wire-format query.
+pub type DohPost<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
 /// Run a DNS query through the given DoH transport (blocking).
-pub fn resolve_doh(domain: &str, qtype: u16, post: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>) -> Result<Vec<IpAddr>, String> {
+pub fn resolve_doh(domain: &str, qtype: u16, post: DohPost<'_>) -> Result<Vec<IpAddr>, String> {
     let q = dns::build_query(domain, qtype, 0x1234).map_err(|e| format!("bad domain: {e:?}"))?;
     let wire = post(&q)?;
     let resp = dns::parse_response(&wire).map_err(|e| format!("DoH response parse: {e:?}"))?;
@@ -48,7 +49,7 @@ pub fn resolve_doh(domain: &str, qtype: u16, post: &dyn Fn(&[u8]) -> Result<Vec<
     Ok(resp.ips)
 }
 
-pub fn dns_check(domain: &str, post: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>) -> DnsCheck {
+pub fn dns_check(domain: &str, post: DohPost<'_>) -> DnsCheck {
     let mut chk = DnsCheck::default();
     match resolve_system(domain, Duration::from_secs(4)) {
         Ok(ips) => chk.system_ips = ips,
@@ -225,7 +226,7 @@ pub fn probe_set(ips: &[IpAddr], domain: &str, timeout: Duration) -> ProbeSet {
 /// strategy applied to the domain (or None when the engine is not running).
 pub fn diagnose_domain(
     domain: &str,
-    post: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>,
+    post: DohPost<'_>,
     direct: &dyn Fn(&str, &[IpAddr]) -> ProbeSet,
     with_bypass: &dyn Fn(&str, &[IpAddr]) -> ProbeSet,
     bypass_engaged: bool,
@@ -238,7 +239,16 @@ pub fn diagnose_domain(
     } else {
         ProbeSet::default()
     };
-    let report = ProbeReport { domain: domain.to_string(), dns, direct: direct_set, with_bypass: bypass_set, bypass_engaged };
+    let report = ProbeReport {
+        domain: domain.to_string(),
+        dns,
+        direct: direct_set,
+        with_bypass: bypass_set,
+        bypass_engaged,
+        // The caller applies the strategy through its own engine handle; the
+        // name is only known to the control plane, which fills it in itself.
+        active_profile: None,
+    };
     classify(&report)
 }
 

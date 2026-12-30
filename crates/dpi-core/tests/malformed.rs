@@ -168,9 +168,7 @@ fn mutated_http_requests_never_panic() {
 #[test]
 fn mutated_packets_never_panic_and_engine_is_robust() {
     let mut rng = Rng::new(77);
-    let mut cfg = Config::default();
-    cfg.max_flows = 64;
-    cfg.hold_timeout_ms = 50;
+    let cfg = Config { max_flows: 64, hold_timeout_ms: 50, ..Config::default() };
     let mut engine = Engine::new(&cfg);
     for i in 0..3000u64 {
         let len = 40 + rng.below(180);

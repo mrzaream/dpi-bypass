@@ -46,7 +46,7 @@ security, thread model) is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ```
 dpi-bypass/
-├── Cargo.toml                 workspace (edition 2021, Rust 1.75+)
+├── Cargo.toml                 workspace (edition 2021, Rust 1.78+)
 ├── crates/
 │   ├── dpi-core/              platform-independent engine
 │   │   ├── src/packet.rs      IPv4/IPv6, TCP, UDP parsing/building, checksums
@@ -91,7 +91,7 @@ dpi-bypass/
 ## Requirements
 
 - Windows 10 or 11, x64.
-- [Rust](https://rustup.rs) 1.75 or newer with the `x86_64-pc-windows-msvc`
+- [Rust](https://rustup.rs) 1.78 or newer with the `x86_64-pc-windows-msvc`
   target and the Visual Studio Build Tools (C++ linker).
 - Administrator rights **only** for `install.ps1` / `uninstall.ps1` and for
   running the service. The GUI runs as a normal user.
@@ -106,7 +106,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
 This runs the tests, builds release binaries, checks the SHA-256 of
 `WinDivert.dll` and `WinDivert64.sys` against the pinned official values,
-copies everything into `dist\`, and produces `DpiBypass-0.1.0-win64.zip`.
+copies everything into `dist\`, and produces `DpiBypass-0.2.0-win64.zip`.
 
 Manual equivalent:
 
@@ -178,7 +178,7 @@ to the tray; the bypass keeps running. Right-click the tray icon for
 | **Excluded domains** | Domains that must never be modified. Exclusions win over inclusions (useful for banking, work VPN portals, captive portals). |
 | **Strategy profile** | One of the built-in presets (see below). The line under the box describes what it does. |
 | **Block QUIC (UDP 443)** | Drops outbound UDP/443 for included domains so browsers fall back to TCP (where TLS strategies apply). On by default. |
-| **Use DNS over HTTPS** | For included domains, DNS A/AAAA queries are answered over HTTPS instead of the (possibly poisoned) system resolver. On by default. If DoH fails, the original query is forwarded untouched. |
+| **Use DNS over HTTPS** | For included domains, DNS A/AAAA queries are answered over HTTPS instead of the (possibly poisoned) system resolver. On by default. Lookups run on worker threads and never delay other traffic; if DoH fails or does not answer within the configured timeout, the original query is forwarded untouched. |
 | **Log domain names** | Off by default. When off, log lines describe events without domain names. |
 | **Start with Windows** | Sets the service to automatic start or demand start. |
 | **Apply settings** | Saves to `%ProgramData%\DpiBypass\config.json`; most settings take effect immediately. |
@@ -401,13 +401,15 @@ The packet path does almost nothing to traffic it is not changing:
 outbound packets on flows that were already decided (the vast majority on a
 real machine) are parsed and passed straight through without allocation.
 `cargo run --release -p dpi-sim --example hotpath` measures this offline; on
-the Linux build machine it reports ~54 ns per established packet and ~2.7 µs
-per new flow whose ClientHello is collected and split. The engine's buffers
-are bounded (`max_flows`, `max_held_bytes`, `max_hold_segments`,
-`InjectionTracker` 4096 entries, DoH cache `doh.cache_entries`); an injected
-packet is recognised by a cheap location key first and only then by its full
-canonical fingerprint, so the per-packet cost does not grow with the size of
-the packet for traffic that is merely passing through.
+the 2 vCPU Linux build VM it reports ~45 ns per established packet (through
+the allocation-free `handle_into` the service uses) and ~1.9 µs per new flow
+whose ClientHello is collected and split. The engine's buffers are bounded
+(`max_flows`, `max_hold_segments`, `InjectionTracker` 4096 entries, DoH cache
+`doh.cache_entries`, 64 parked DoH queries); an injected packet is recognised
+by a cheap location key first and only then by its full canonical fingerprint,
+so the per-packet cost does not grow with the size of the packet for traffic
+that is merely passing through. DNS over HTTPS is resolved on worker threads,
+so a slow DoH server never delays other traffic.
 
 ## Testing — what was actually verified, and what was not
 
@@ -415,17 +417,17 @@ Ran on the build machine (Linux, Rust toolchain, this repository) and in
 GitHub Actions (`.github/workflows/ci.yml`: the Linux job runs the same host
 tests plus the hot-path benchmark; the `windows-latest` MSVC job runs
 `cargo test --workspace`, `scripts/build.ps1`, and a `dpi-service version` /
-`dpi-service verify` smoke test, and uploads `DpiBypass-0.1.0-win64.zip`):
+`dpi-service verify` smoke test, and uploads `DpiBypass-0.2.0-win64.zip`):
 
 | Suite | Result |
 |---|---|
-| `cargo test --workspace` — `dpi-core` unit tests (parsers: IPv4/IPv6/TCP/UDP, TLS ClientHello incl. multi-segment and mid-SNI splits, HTTP Host parsing and variants, DNS parsing and DoH adaption, strategy planner, engine flows/holds/eviction/injection tracker, streaming fingerprint vs reference, rules, auto-tune ranking, diagnostics classification, IPC framing) | 48 passed |
+| `cargo test --workspace` — `dpi-core` unit tests (parsers: IPv4/IPv6/TCP/UDP, TLS ClientHello incl. multi-segment and mid-SNI splits, HTTP Host parsing and variants, DNS parsing and DoH adaption, strategy planner, engine flows/holds/eviction/injection tracker, packed flow key, keyed hasher, streaming fingerprint vs reference, word-wise checksum vs byte-wise reference, golden decoy ClientHello, rules, auto-tune ranking, diagnostics classification, IPC framing) | 52 passed |
 | `dpi-core` malformed-input suite (`tests/malformed.rs`: random and bit-flipped packets, truncated headers, hostile option lengths, bogus DNS pointers, oversized SNI, HTTP smuggling shapes) | 10 passed |
-| `dpi-service` unit tests (runner pipeline, DoH interception + cache + fallback, end-to-end bypass against the simulated DPI filter, control plane: status/start/stop/config persistence, Auto-tune ranking and profile saving, diagnostics with the bypass, log tail/clear, domain input cleanup, config store, logger rotation, DoH URL parsing, TCP/TLS/QUIC probe helpers) | 22 passed |
+| `dpi-service` unit tests (runner pipeline, DoH interception + cache + fallback, a DoH lookup that never blocks other packets, coalesced retransmissions, bounded pending table, timeout fallback, release on shutdown, end-to-end bypass against the simulated DPI filter, control plane: status/start/stop/config persistence, Auto-tune ranking and profile saving, diagnostics with the bypass, log tail/clear, domain input cleanup, config store, logger rotation, DoH URL parsing, TCP/TLS/QUIC probe helpers) | 27 passed |
 | `dpi-gui` unit tests (domain list cleanup, form↔config mapping, status text, log follower) | 6 passed |
 | `dpi-sim` integration tests (16) — simulated filter (SNI match, split ClientHello across segments, RST injection, QUIC drop, TTL expiry, bad checksum) driving a simulated TCP/TLS server through every strategy | 16 passed |
 | `cargo check --target x86_64-pc-windows-gnu -p dpi-service -p dpi-gui` | compiles (type-checks the Windows-only code) |
-| `cargo run --release -p dpi-sim --example hotpath` — per-packet cost of the engine on this machine | established (passed-through) packets: ~54 ns/packet; new flow with ClientHello: ~2.7 µs/flow (see "Performance" below) |
+| `cargo run --release -p dpi-sim --example hotpath` — per-packet cost of the engine on this machine | established (passed-through) packets: ~45 ns/packet via `handle_into` (~65 ns through the allocating `handle` wrapper); new flow with ClientHello: ~1.9 µs/flow |
 
 **Not verified here — needs a real Windows machine and a real filtered network:**
 

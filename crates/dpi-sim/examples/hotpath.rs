@@ -41,12 +41,16 @@ fn run_established(config: &Config, label: &str) {
     }
     engine.take_events();
     let before = engine.stats().clone();
+    // The service calls `handle_into` with a reused instruction buffer; the
+    // allocating `handle` wrapper is measured separately below.
+    let mut buf: Vec<Instruction> = Vec::with_capacity(4);
     let start = Instant::now();
     let mut anomalies = 0usize;
     for r in 0..ROUNDS {
         for p in &pool {
-            let inst = engine.handle(p, 10 + r as u64);
-            if inst.len() != 1 || !matches!(inst[0], Instruction::PassOriginal) {
+            buf.clear();
+            engine.handle_into(p, 10 + r as u64, &mut buf);
+            if buf.len() != 1 || !matches!(buf[0], Instruction::PassOriginal) {
                 anomalies += 1;
             }
         }
@@ -56,13 +60,23 @@ fn run_established(config: &Config, label: &str) {
     let per = elapsed.as_nanos() as f64 / packets;
     let after = engine.stats().clone();
     println!(
-        "{label:<12} established: {per:>7.1} ns/packet  ({packets:.0} pkts in {:.1} ms, anomalies={anomalies}, seen={}->{})",
+        "{label:<12} established: {per:>7.1} ns/packet  (handle_into; {packets:.0} pkts in {:.1} ms, anomalies={anomalies}, seen={}->{})",
         elapsed.as_secs_f64() * 1e3,
         before.packets_seen,
         after.packets_seen
     );
     assert_eq!(anomalies, 0);
     assert_eq!(after.packets_modified, before.packets_modified);
+
+    // Same packets through the allocating convenience wrapper.
+    let start = Instant::now();
+    for r in 0..ROUNDS {
+        for p in &pool {
+            std::hint::black_box(engine.handle(p, 10 + r as u64));
+        }
+    }
+    let per_alloc = start.elapsed().as_nanos() as f64 / packets;
+    println!("{label:<12} established: {per_alloc:>7.1} ns/packet  (handle, allocates the result Vec)");
 }
 
 fn run_decide(config: &Config, label: &str) {

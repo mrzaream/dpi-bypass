@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use dpi_core::packet::{self, IPPROTO_TCP, IPPROTO_UDP, TCP_ACK};
 
+#[allow(clippy::too_many_arguments)]
 pub fn ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
     let tcp_len = 20 + payload.len();
     let total = 20 + tcp_len;
@@ -315,6 +316,7 @@ impl TcpServer {
 }
 
 /// IPv6 TCP segment builder.
+#[allow(clippy::too_many_arguments)]
 pub fn ipv6_tcp(src: std::net::Ipv6Addr, dst: std::net::Ipv6Addr, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
     let tcp_len = 20 + payload.len();
     let mut pkt = vec![0u8; 40 + tcp_len];

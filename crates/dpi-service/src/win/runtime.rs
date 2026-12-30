@@ -38,8 +38,7 @@ impl DohResolver for ConfigDoh {
         if !enabled {
             return Err("DoH disabled in configuration".into());
         }
-        let _ = timeout_ms; // WinHTTP timeouts are set per request in WinHttpDoh.
-        WinHttpDoh::new(url).post(wire_query)
+        WinHttpDoh::new(url, timeout_ms).post(wire_query)
     }
 }
 
@@ -92,6 +91,7 @@ pub fn run_stack(stop: Arc<AtomicBool>, is_service: bool) -> StackResult {
         Arc::new(NoDoh)
     };
     let probe = Arc::new(SystemNetProbe { resolver: resolver.clone() });
+    #[allow(clippy::type_complexity)]
     let set_sww: Option<Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>> =
         if is_service { Some(Arc::new(service::set_start_type)) } else { None };
     let control = Arc::new(Control {
@@ -141,11 +141,7 @@ pub fn run_stack(stop: Arc<AtomicBool>, is_service: bool) -> StackResult {
     }
     // Dropping `io` closed the WinDivert handle: every captured, not yet
     // re-injected packet is released unmodified by the driver.
-    log.info(&format!(
-        "capture stopped; injected inbound={} outbound={}",
-        io_sent_inbound(),
-        0
-    ));
+    log.info(&format!("capture stopped; injected inbound={} outbound={}", io.sent_inbound, io.sent_outbound));
 
     // 6. Stop the pipe server.
     stop.store(true, Ordering::SeqCst);
@@ -158,10 +154,6 @@ pub fn run_stack(stop: Arc<AtomicBool>, is_service: bool) -> StackResult {
     }
     log.info("stopped; networking restored to normal");
     StackResult { exit_code: 0 }
-}
-
-fn io_sent_inbound() -> u64 {
-    0
 }
 
 static CONSOLE_STOP: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();

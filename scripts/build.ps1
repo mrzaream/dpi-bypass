@@ -82,7 +82,7 @@ foreach ($name in $expected.Keys) {
 }
 
 if (-not $NoZip) {
-    $zip = Join-Path $root "DpiBypass-0.1.0-win64.zip"
+    $zip = Join-Path $root "DpiBypass-0.2.0-win64.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
     Compress-Archive -Path (Join-Path $OutDir "*") -DestinationPath $zip
     Write-Host "==> Package: $zip"

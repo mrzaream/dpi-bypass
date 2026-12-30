@@ -17,8 +17,7 @@ const YT_HELLO_SEED: u64 = 42;
 const X_SEED: u64 = 43;
 
 fn engine_with(preset: &str, tweak: impl FnOnce(&mut Config)) -> Engine {
-    let mut cfg = Config::default();
-    cfg.strategy = autotune::find_preset(preset).expect("preset exists");
+    let mut cfg = Config { strategy: autotune::find_preset(preset).expect("preset exists"), ..Config::default() };
     tweak(&mut cfg);
     Engine::new(&cfg)
 }
@@ -66,13 +65,13 @@ fn direct_flow(filter: &mut DpiFilter, segments: &[Vec<u8>], port: u16) -> (bool
 fn filter_blocks_unsplit_client_hello_and_allows_clean_domain() {
     let mut filter = DpiFilter::new(FilterRule::default());
     let yt = hello("www.youtube.com", YT_HELLO_SEED);
-    let (reset, server) = direct_flow(&mut filter, &[yt.clone()], 443);
+    let (reset, server) = direct_flow(&mut filter, std::slice::from_ref(&yt), 443);
     assert!(reset, "filter should reset unsplit blocked ClientHello");
     assert!(server.received.is_empty());
 
     let mut filter = DpiFilter::new(FilterRule::default());
     let ok = hello("www.example.org", 7);
-    let (reset, server) = direct_flow(&mut filter, &[ok.clone()], 444);
+    let (reset, server) = direct_flow(&mut filter, std::slice::from_ref(&ok), 444);
     assert!(!reset);
     assert_eq!(server.received, ok);
 }
@@ -83,13 +82,13 @@ fn filter_per_segment_mode_is_defeated_by_plain_split() {
     let rule = FilterRule { mode: FilterMode::PerSegment, ..FilterRule::default() };
     let mut filter = DpiFilter::new(rule.clone());
     let yt = hello("www.youtube.com", YT_HELLO_SEED);
-    let (reset, _) = direct_flow(&mut filter, &[yt.clone()], 443);
+    let (reset, _) = direct_flow(&mut filter, std::slice::from_ref(&yt), 443);
     assert!(reset);
 
     // Engine with plain SNI split bypasses a per-segment filter.
     let mut engine = engine_with("split_sni", |_| {});
     let mut filter = DpiFilter::new(rule);
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
     assert!(!results.iter().any(|r| r.any_reset()));
     assert_eq!(server.received, yt, "server must reassemble the exact ClientHello");
     assert!(engine.stats().flows_desynced >= 1);
@@ -103,14 +102,14 @@ fn reassembling_filter_defeats_plain_split_but_not_low_ttl_decoy() {
     // Plain split vs reassembling filter: blocked.
     let mut engine = engine_with("split_sni", |_| {});
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, false);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, false);
     assert!(results.iter().any(|r| r.any_reset()), "reassembling DPI should still see SNI");
     let _ = server;
 
     // Low-TTL fake ClientHello first: filter latches onto decoy SNI -> allow.
     let mut engine = engine_with("fake_ttl_split", |_| {});
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
     assert!(!results.iter().any(|r| r.any_reset()));
     assert_eq!(server.received, yt, "real ClientHello must reach the server intact");
     assert!(server.expired_ttl_drops >= 1, "low-TTL decoy must not reach the server");
@@ -130,7 +129,7 @@ fn bad_checksum_decoy_only_works_against_checksum_blind_filter() {
     // Checksum-blind filter: decoy is inspected and latches the connection -> allow.
     let mut engine = engine_with("fake_badsum_split", |_| {});
     let mut filter = DpiFilter::new(FilterRule { checksum_aware: false, ..FilterRule::default() });
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
     assert!(!results.iter().any(|r| r.any_reset()));
     assert_eq!(server.received, yt);
     assert!(server.invalid_checksum_drops >= 1, "bad-checksum decoy must be dropped by the server");
@@ -149,7 +148,7 @@ fn disorder_defeats_per_segment_filter_and_server_reassembles() {
     let yt = hello("x.com", X_SEED);
     let mut engine = engine_with("split_sni_disorder", |_| {});
     let mut filter = DpiFilter::new(FilterRule { mode: FilterMode::PerSegment, ..FilterRule::default() });
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
     assert!(!results.iter().any(|r| r.any_reset()));
     assert_eq!(server.received, yt, "out-of-order segments must reassemble at the server");
     // Check that the first emitted real segment is the tail of the ClientHello.
@@ -221,7 +220,7 @@ fn excluded_and_unlisted_domains_are_untouched() {
         cfg.exclude_domains = vec!["example.org".into()];
     });
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (results, server) = run_flow(&mut engine, &mut filter, &[ex.clone()], 443, false);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&ex), 443, false);
     assert!(!results.iter().any(|r| r.any_reset()));
     assert_eq!(server.received, ex);
     assert!(engine.stats().flows_excluded == 1);
@@ -238,7 +237,7 @@ fn non_included_domain_passes_through_even_when_filtered() {
         cfg.include_domains = vec!["youtube.com".into()];
     });
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (results, _server) = run_flow(&mut engine, &mut filter, &[x.clone()], 443, false);
+    let (results, _server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&x), 443, false);
     // The filter resets it because the engine deliberately did not touch it.
     assert!(results.iter().any(|r| r.any_reset()));
     assert!(engine.stats().flows_excluded >= 1);
@@ -282,13 +281,13 @@ fn http_host_block_bypassed_by_decoy_and_by_split_for_per_segment_filter() {
     let req = http_request("x.com");
     // Baseline: direct flow blocked by filter (reassembling).
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (reset, _) = direct_flow(&mut filter, &[req.clone()], 80);
+    let (reset, _) = direct_flow(&mut filter, std::slice::from_ref(&req), 80);
     assert!(reset);
 
     // Decoy-based combo bypasses reassembling HTTP filter.
     let mut engine = engine_with("full_combo", |_| {});
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (results, server) = run_flow(&mut engine, &mut filter, &[req.clone()], 80, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&req), 80, true);
     assert!(!results.iter().any(|r| r.any_reset()));
     // Host case variation was applied in-stream, so compare case-insensitively.
     assert_eq!(String::from_utf8(server.received.clone()).unwrap().to_ascii_lowercase(), String::from_utf8(req.clone()).unwrap().to_ascii_lowercase());
@@ -296,7 +295,7 @@ fn http_host_block_bypassed_by_decoy_and_by_split_for_per_segment_filter() {
     // Host-mid split defeats per-segment filter without any decoy.
     let mut engine = engine_with("http_variant_split", |_| {});
     let mut filter = DpiFilter::new(FilterRule { mode: FilterMode::PerSegment, ..FilterRule::default() });
-    let (results, server) = run_flow(&mut engine, &mut filter, &[req.clone()], 80, false);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&req), 80, false);
     assert!(!results.iter().any(|r| r.any_reset()));
     let got = String::from_utf8(server.received.clone()).unwrap();
     assert_eq!(got.to_ascii_lowercase(), String::from_utf8(req).unwrap().to_ascii_lowercase());
@@ -309,7 +308,7 @@ fn recaptured_injected_packets_are_not_processed_twice() {
     let yt = hello("www.youtube.com", YT_HELLO_SEED);
     let mut engine = engine_with("fake_ttl_disorder", |_| {});
     let mut filter = DpiFilter::new(FilterRule::default());
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
     assert_eq!(server.received, yt);
     assert!(!results.iter().any(|r| r.any_reset()));
     let injected = results.iter().map(|r| r.emitted.len()).sum::<usize>();
@@ -347,12 +346,12 @@ fn drop_action_filter_is_bypassed_by_decoy_but_plain_split_is_dropped() {
     let rule = FilterRule { action: FilterAction::Drop, ..FilterRule::default() };
     let mut engine = engine_with("split_sni", |_| {});
     let mut filter = DpiFilter::new(rule.clone());
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, false);
-    assert!(results.iter().any(|r| r.any_reset() == false) && server.received != yt);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, false);
+    assert!(results.iter().any(|r| !r.any_reset()) && server.received != yt);
 
     let mut engine = engine_with("fake_ttl_split", |_| {});
     let mut filter = DpiFilter::new(rule);
-    let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+    let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
     assert!(!results.iter().any(|r| r.any_reset()));
     assert_eq!(server.received, yt);
 }
@@ -365,7 +364,7 @@ fn every_preset_runs_and_preserves_the_stream_against_relevant_filter() {
         let mut engine = engine_with(&preset.name, |_| {});
         // Reassembling filter: the harshest one.
         let mut filter = DpiFilter::new(FilterRule::default());
-        let (results, server) = run_flow(&mut engine, &mut filter, &[yt.clone()], 443, true);
+        let (results, server) = run_flow(&mut engine, &mut filter, std::slice::from_ref(&yt), 443, true);
         let bypassed = !results.iter().any(|r| r.any_reset());
         if bypassed {
             any_success += 1;

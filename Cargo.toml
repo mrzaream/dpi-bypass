@@ -10,10 +10,12 @@ default-members = ["crates/dpi-core", "crates/dpi-sim"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.75"
+# Real minimum: Cargo.lock uses lockfile format v4, which Cargo parses from
+# 1.78 (verified: `cargo +1.78.0 test --workspace --locked` passes).
+rust-version = "1.78"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -23,7 +25,9 @@ dpi-core = { path = "crates/dpi-core" }
 dpi-sim = { path = "crates/dpi-sim" }
 
 [profile.release]
-opt-level = "s"
+# Speed over size: the per-packet engine is the one hot loop in the product,
+# and `3` costs only a few KiB here (measured: decide path ~13% faster).
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

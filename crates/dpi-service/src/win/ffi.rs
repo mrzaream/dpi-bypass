@@ -109,12 +109,11 @@ impl WindivertAddress {
     }
     /// Construct an address for injecting an outbound packet at the network layer.
     pub fn inject(outbound: bool, is_ipv6: bool, impostor: bool) -> Self {
-        let mut a = WindivertAddress::default();
-        a.bits = 0 // WINDIVERT_LAYER_NETWORK = 0, event = 0
-            | if outbound { 1 << 17 } else { 0 }
-            | if impostor { 1 << 19 } else { 0 }
-            | if is_ipv6 { 1 << 20 } else { 0 };
-        a
+        WindivertAddress {
+            // WINDIVERT_LAYER_NETWORK = 0 in the low byte; event = 0.
+            bits: if outbound { 1 << 17 } else { 0 } | if impostor { 1 << 19 } else { 0 } | if is_ipv6 { 1 << 20 } else { 0 },
+            ..WindivertAddress::default()
+        }
     }
 }
 
@@ -130,25 +129,35 @@ pub const WINDIVERT_PARAM_QUEUE_LENGTH: u32 = 0;
 pub const WINDIVERT_PARAM_QUEUE_TIME: u32 = 1;
 pub const WINDIVERT_PARAM_QUEUE_SIZE: u32 = 2;
 
-/// Function pointers resolved from WinDivert.dll at runtime.
+/// Signatures of the WinDivert entry points (windivert.h), resolved from
+/// WinDivert.dll at runtime. Named here so the `transmute`s below carry
+/// their target type explicitly and can be checked against the header.
+type FnOpen = unsafe extern "system" fn(LPCWSTR, u32, i16, u64) -> HANDLE;
+type FnRecv = unsafe extern "system" fn(HANDLE, *mut c_void, u32, *mut u32, *mut WindivertAddress) -> BOOL;
+type FnRecvEx = unsafe extern "system" fn(
+    HANDLE,
+    *mut c_void,
+    u32,
+    *mut u32,
+    u64,
+    *mut WindivertAddress,
+    *mut u32,
+    *mut Overlapped,
+) -> BOOL;
+type FnSend = unsafe extern "system" fn(HANDLE, *const c_void, u32, *mut u32, *const WindivertAddress) -> BOOL;
+type FnShutdown = unsafe extern "system" fn(HANDLE, i32) -> BOOL;
+type FnClose = unsafe extern "system" fn(HANDLE) -> BOOL;
+type FnSetParam = unsafe extern "system" fn(HANDLE, u32, u64) -> BOOL;
+
 pub struct WinDivertApi {
     pub module: *mut c_void,
-    pub open: unsafe extern "system" fn(LPCWSTR, u32, i16, u64) -> HANDLE,
-    pub recv: unsafe extern "system" fn(HANDLE, *mut c_void, u32, *mut u32, *mut WindivertAddress) -> BOOL,
-    pub recvex: unsafe extern "system" fn(
-        HANDLE,
-        *mut c_void,
-        u32,
-        *mut u32,
-        u64,
-        *mut WindivertAddress,
-        *mut u32,
-        *mut Overlapped,
-    ) -> BOOL,
-    pub send: unsafe extern "system" fn(HANDLE, *const c_void, u32, *mut u32, *const WindivertAddress) -> BOOL,
-    pub shutdown: unsafe extern "system" fn(HANDLE, i32) -> BOOL,
-    pub close: unsafe extern "system" fn(HANDLE) -> BOOL,
-    pub set_param: unsafe extern "system" fn(HANDLE, u32, u64) -> BOOL,
+    pub open: FnOpen,
+    pub recv: FnRecv,
+    pub recvex: FnRecvEx,
+    pub send: FnSend,
+    pub shutdown: FnShutdown,
+    pub close: FnClose,
+    pub set_param: FnSetParam,
 }
 
 unsafe impl Send for WinDivertApi {}
@@ -173,13 +182,13 @@ impl WinDivertApi {
             Ok(p)
         }
         let result = (|| -> Result<Self, String> {
-            let open = unsafe { std::mem::transmute(sym(module, "WinDivertOpen")?) };
-            let recv = unsafe { std::mem::transmute(sym(module, "WinDivertRecv")?) };
-            let recvex = unsafe { std::mem::transmute(sym(module, "WinDivertRecvEx")?) };
-            let send = unsafe { std::mem::transmute(sym(module, "WinDivertSend")?) };
-            let shutdown = unsafe { std::mem::transmute(sym(module, "WinDivertShutdown")?) };
-            let close = unsafe { std::mem::transmute(sym(module, "WinDivertClose")?) };
-            let set_param = unsafe { std::mem::transmute(sym(module, "WinDivertSetParam")?) };
+            let open: FnOpen = unsafe { std::mem::transmute(sym(module, "WinDivertOpen")?) };
+            let recv: FnRecv = unsafe { std::mem::transmute(sym(module, "WinDivertRecv")?) };
+            let recvex: FnRecvEx = unsafe { std::mem::transmute(sym(module, "WinDivertRecvEx")?) };
+            let send: FnSend = unsafe { std::mem::transmute(sym(module, "WinDivertSend")?) };
+            let shutdown: FnShutdown = unsafe { std::mem::transmute(sym(module, "WinDivertShutdown")?) };
+            let close: FnClose = unsafe { std::mem::transmute(sym(module, "WinDivertClose")?) };
+            let set_param: FnSetParam = unsafe { std::mem::transmute(sym(module, "WinDivertSetParam")?) };
             Ok(Self { module, open, recv, recvex, send, shutdown, close, set_param })
         })();
         if result.is_err() {

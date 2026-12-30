@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   Can be run either from the assembled package folder (where the executables
-  sit next to this script, e.g. after extracting DpiBypass-0.1.0-win64.zip) or
+  sit next to this script, e.g. after extracting DpiBypass-0.2.0-win64.zip) or
   from the repository's installer\ folder (payload is taken from ..\dist).
 
 .PARAMETER InstallDir
