@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-tests:
+    name: Host tests and hot-path benchmark (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Packet-engine hot-path benchmark
+        run: cargo run --release --locked -p dpi-sim --example hotpath
+
+  windows:
+    name: Windows x64 build, tests and package (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test --workspace (Windows, MSVC)
+        run: cargo test --workspace --locked
+
+      - name: Build with scripts/build.ps1 (verifies WinDivert hashes, builds, packages)
+        shell: pwsh
+        run: ./scripts/build.ps1 -SkipTests
+
+      - name: Smoke test dpi-service.exe version and verify
+        shell: pwsh
+        run: |
+          $svc = Join-Path "dist" "dpi-service.exe"
+          & $svc version
+          if ($LASTEXITCODE -ne 0) { throw "dpi-service version failed" }
+          & $svc verify
+          if ($LASTEXITCODE -ne 0) { throw "dpi-service verify failed" }
+
+      - name: Upload DpiBypass-0.1.0-win64.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: DpiBypass-0.1.0-win64
+          path: DpiBypass-0.1.0-win64.zip
+          if-no-files-found: error
+
+      - name: Upload dist folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-win64
+          path: dist/
+          if-no-files-found: error

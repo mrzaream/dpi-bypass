@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dpi-core",
+    "crates/dpi-sim",
+    "crates/dpi-service",
+    "crates/dpi-gui",
+]
+default-members = ["crates/dpi-core", "crates/dpi-sim"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.75"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+dpi-core = { path = "crates/dpi-core" }
+dpi-sim = { path = "crates/dpi-sim" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
