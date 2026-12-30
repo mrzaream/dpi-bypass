@@ -281,6 +281,16 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         drop(l);
         let (tcp, _tls) = tcp_tls_probe(IpAddr::from([127, 0, 0, 1]), "example.org", port, Duration::from_secs(2));
+        // On Windows (and on the GitHub-hosted Windows runners in particular)
+        // the firewall may silently drop the SYN to a closed loopback port, so
+        // the OS reports a timeout instead of a refusal. Both mean "nothing is
+        // listening"; Unix always reports a refusal or reset here.
+        #[cfg(not(windows))]
         assert!(matches!(tcp, TcpOutcome::Refused | TcpOutcome::Reset), "got {tcp:?}");
+        #[cfg(windows)]
+        assert!(
+            matches!(tcp, TcpOutcome::Refused | TcpOutcome::Reset | TcpOutcome::TimedOut),
+            "got {tcp:?}"
+        );
     }
 }
